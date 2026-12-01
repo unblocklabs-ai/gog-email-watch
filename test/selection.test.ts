@@ -462,3 +462,32 @@ test("deterministic rule wakes reuse per-cycle rule memberships instead of repea
     assert.ok(ruleSearchCalls <= 4, `expected <= 4 rule searchPage calls across full wake+label cycle, got ${ruleSearchCalls}`);
   } finally { await workflow.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("wake prompt defaults email sending to agent rules via gog CLI and does not mandate gog_email_reply", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gog-email-selection-test-"));
+  const messages: GmailMessage[] = [];
+  const source = mailbox(messages);
+  let capturedPrompt = "";
+  let capturedExternalDelivery = "";
+  const config = parseConfig({ account, settings: { wakeFrom: ["vip@example.com"], wakeScope: "in:inbox" } });
+  let workflow: Workflow;
+  const subagent: MailSubagent = { async run({ idempotencyKey, sessionKey, message: prompt }) {
+    capturedPrompt = prompt;
+    const id = jobId(idempotencyKey);
+    capturedExternalDelivery = workflow.context(id, sessionKey).externalDelivery;
+    workflow.complete({ jobId: id, sessionKey, reason: "Sent via gog CLI" });
+    return { runId: id, sessionKey };
+  }, async waitForRun() { return { status: "ok" }; } };
+  workflow = createMailWorkflow({ config, stateDir: dir, mail: source.mail, subagent });
+  try {
+    await workflow.cycle();
+    messages.push(message(1, { sender: "vip@example.com", received: Date.now() + 100 }));
+    await workflow.cycle();
+    assert.match(capturedPrompt, /agent's own rules/i);
+    assert.match(capturedPrompt, /gog gmail send/i);
+    assert.match(capturedPrompt, /optional shortcut/i);
+    assert.doesNotMatch(capturedPrompt, /Do not bypass/i);
+    assert.match(capturedExternalDelivery, /gog CLI/i);
+    assert.equal(workflow.inspect("aa01")[0].message.status, "done");
+  } finally { await workflow.stop(); rmSync(dir, { recursive: true, force: true }); }
+});

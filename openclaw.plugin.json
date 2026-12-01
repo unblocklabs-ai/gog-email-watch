@@ -1,7 +1,7 @@
 {
   "id": "gog-email-watch",
   "name": "Gog Email Watch",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Label-first Gmail triage, configurable mailbox routing and optional approved-sender responses.",
   "activation": {
     "onStartup": true
@@ -340,12 +340,12 @@
               },
               "replyAllowed": {
                 "default": true,
-                "description": "Allow in-thread replies in responder and triage jobs. Existing approved-sender and recipient checks still apply. Live-editable; false disables sends.",
+                "description": "Allow the optional gog_email_reply helper in responder and triage jobs. Approved-sender and recipient checks apply to that helper; does not restrict the agent's own gog CLI sending rules.",
                 "type": "boolean"
               },
               "triageReplyAllowed": {
                 "default": null,
-                "description": "Triage reply permission; null inherits replyAllowed. Global replyAllowed=false always disables sends.",
+                "description": "Triage permission for the optional gog_email_reply helper; null inherits replyAllowed.",
                 "anyOf": [
                   {
                     "type": "boolean"
@@ -357,7 +357,7 @@
               },
               "replyRecipients": {
                 "default": null,
-                "description": "Allowed reply recipients as addresses or exact domains; null inherits domains and senders. Waking never grants reply permission.",
+                "description": "Allowed recipients for the optional gog_email_reply helper as addresses or exact domains; null inherits domains and senders.",
                 "anyOf": [
                   {
                     "type": "array",
@@ -848,12 +848,12 @@
                     },
                     "replyAllowed": {
                       "default": true,
-                      "description": "Allow in-thread replies in responder and triage jobs. Existing approved-sender and recipient checks still apply. Live-editable; false disables sends.",
+                      "description": "Allow the optional gog_email_reply helper in responder and triage jobs. Approved-sender and recipient checks apply to that helper; does not restrict the agent's own gog CLI sending rules.",
                       "type": "boolean"
                     },
                     "triageReplyAllowed": {
                       "default": null,
-                      "description": "Triage reply permission; null inherits replyAllowed. Global replyAllowed=false always disables sends.",
+                      "description": "Triage permission for the optional gog_email_reply helper; null inherits replyAllowed.",
                       "anyOf": [
                         {
                           "type": "boolean"
@@ -865,7 +865,7 @@
                     },
                     "replyRecipients": {
                       "default": null,
-                      "description": "Allowed reply recipients as addresses or exact domains; null inherits domains and senders. Waking never grants reply permission.",
+                      "description": "Allowed recipients for the optional gog_email_reply helper as addresses or exact domains; null inherits domains and senders.",
                       "anyOf": [
                         {
                           "type": "array",

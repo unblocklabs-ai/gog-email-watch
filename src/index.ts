@@ -104,7 +104,7 @@ export default definePluginEntry({
         {
           name: "gog_email_reply",
           label: "Reply to watched email",
-          description: "Reply within an active responder or triage job when settings.replyAllowed is true. Select threadId for multi-conversation wakes; each conversation may be replied to once. Existing approved-sender/recipient checks apply. Pass recipients to narrow delivery to a subset of the approved From/To/Cc participants. Use externalScheduling only for scheduling with visible external participants; externalTo only for recipients explicitly requested by an approved sender.",
+          description: "Optional convenience helper to reply in plain text within an active job's existing thread when settings.replyAllowed is true (with approved-sender/recipient checks and deduplication). Not required: agents may send replies, new threads, HTML, attachments, or drafts directly via gog CLI under their own agent rules. Select threadId for multi-conversation wakes; pass recipients to narrow approved From/To/Cc participants; use externalScheduling/replyTargetMessageId/externalTo only for explicit scheduling or approved-sender requests.",
           parameters: Type.Object({
             ...accountProperty,
             jobId: Type.String(),
@@ -154,7 +154,7 @@ export default definePluginEntry({
         },
         ...(["complete", "defer"] as const).map(operation => ({
           name: `gog_email_${operation}`, label: `${operation} email job`,
-          description: operation === "complete" ? "Finish an active job after handling its conversations, with or without replies. Email delivery is recorded separately by the reply tool." : "Defer unfinished conversations until a future Unix timestamp in seconds. Replied conversations stay complete. Fresh checks run before resuming.",
+          description: operation === "complete" ? "Finish an active job after handling its conversations (including when you sent or drafted via gog CLI, used gog_email_reply, or took no email action)." : "Defer unfinished conversations until a future Unix timestamp in seconds. Replied conversations stay complete. Fresh checks run before resuming.",
           parameters: Type.Object({ ...accountProperty, jobId: Type.String(), reason: Type.String({ minLength: 1 }), ...(operation === "defer" ? { until: Type.Integer() } : {}) }),
           async execute(_id: string, params: Record<string, unknown>) {
             if (operation === "defer" && typeof params.until !== "number") throw new Error("until is required");

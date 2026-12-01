@@ -9,9 +9,9 @@ Label-first Gmail triage and an optional approved-sender responder, using the no
   remaining conversations; code maps labels to **wake**, **queue**, **skip**, or **delete**.
   By default this covers recent existing and newly arriving Inbox mail. Messages
   older than **30 days** are skipped in code before inference, labels or waking.
-  All senders can be classified. The awakened agent can reply to approved senders
-  when `settings.replyAllowed` is true (the default); classification does not expand
-  the sender allowlist.
+  All senders can be classified. Outbound email sending defaults to the awakened
+  agent's own rules via `gog` CLI (`gog_email_reply` remains available as an optional
+  plain-text in-thread helper when `settings.replyAllowed` is true).
 - **Without `triage`:** the responder handles new mail from configured senders, with full
   conversation context and an in-thread reply/skip helper. Authentication,
   self-mail, automated-message exclusions and sender activation cutoffs still
@@ -541,9 +541,9 @@ host/provider/platform constraints.
 
 | Setting | Type / default | Behavior |
 | --- | --- | --- |
-| `replyAllowed` | Boolean; `true` | Enable replies in triage and responder jobs. `false` disables sends without suppressing wakes. Live-editable; existing sender, recipient and duplicate-send checks remain. |
-| `triageReplyAllowed` | Boolean or `null`; `null` | Further restrict replies in every label-driven wake, including code rules and compatibility aliases; null inherits `replyAllowed`. A global false always wins. The legacy approved-sender responder remains separate. |
-| `replyRecipients` | Address/domain array or `null`; `null` | Explicit recipient allowlist replacing the default recipient filtering; null keeps legacy approved-recipient/scheduling behavior, `[]` denies all. Does not authorize a requester or widen the sender allowlist. |
+| `replyAllowed` | Boolean; `true` | Enable the optional `gog_email_reply` in-thread helper in triage and responder jobs. `false` disables that helper without restricting the agent's own `gog` CLI sending rules. |
+| `triageReplyAllowed` | Boolean or `null`; `null` | Further restrict the optional `gog_email_reply` helper in label-driven wakes; null inherits `replyAllowed`. |
+| `replyRecipients` | Address/domain array or `null`; `null` | Explicit recipient allowlist for the optional `gog_email_reply` helper; null keeps legacy approved-recipient/scheduling behavior, `[]` denies all for that helper. |
 | `wakeFrom` | Deprecated address/domain array; `[]` | Compatibility alias for new-only wake label rules. Prefer `policy.labels[].match.senders/domains`. |
 | `wakeScope` | Deprecated Gmail query; `"in:inbox"` | Compatibility query scope for wake aliases. Prefer `policy.labels[].match.query`. |
 | `wakeQuery` | Deprecated Gmail query; `""` | Compatibility alias for a new-only query-matched wake label. Prefer `match.query` and `match.newOnly`. |
@@ -625,10 +625,10 @@ prompts remain custom: explicitly update `policy.prompt` to adopt the new defaul
 | `gog_email_status` | `{}` | Service health, active plugin jobs and elapsed times, next queue/deferred eligibility, polling errors, counts and latest scan progress. No Gmail or Jev requests. |
 | `gog_email_inspect` | Optional **one of** `id`, `jobId`, `scan: true` | Read-only message diagnostics, persisted job context/receipts, or latest scan results. With no selector, lists all discovered messages without a sample cap. Works without triage. |
 | `gog_email_context` | `jobId` | One entry per conversation in `messages`, with `threadId`, covered `messageIds`, classification, reply permission/status, reply target and full transcript path. |
-| `gog_email_complete` | `jobId`, `reason` | Finish after handling all conversations, with or without replies. Delivery receipts are recorded separately by the reply tool. |
+| `gog_email_complete` | `jobId`, `reason` | Finish after handling all conversations (whether sending/drafting via `gog` CLI, using `gog_email_reply`, or taking no email action). |
 | `gog_email_skip` | `jobId`, `reason` | Finish an active job when no action is needed. |
 | `gog_email_defer` | `jobId`, `reason`, `until` | Resume unfinished conversations at a future Unix timestamp in seconds, after fresh checks. Replied conversations stay done. Explicit deferral bypasses the ordinary queue interval when due; polling and active work can still delay dispatch. |
-| `gog_email_reply` | `jobId`, plaintext `body`; `threadId` for multi-conversation wakes; optional `recipients`, `externalScheduling`, `replyTargetMessageId`, `externalTo` | Reply in a covered conversation's original thread when `replyAllowed` is true. Pass `recipients` to narrow delivery to a subset of the approved `From`/`To`/`Cc` participants (never expands recipients). The account's gog signature is appended. Existing sender/recipient checks apply. |
+| `gog_email_reply` | `jobId`, plaintext `body`; `threadId` for multi-conversation wakes; optional `recipients`, `externalScheduling`, `replyTargetMessageId`, `externalTo` | Optional convenience helper to reply in plain text within a covered conversation's original thread when `replyAllowed` is true (with approved-sender/recipient checks, signature, and deduplication). Not required: agents default to their own sending rules via `gog` CLI for new threads, HTML, attachments, drafts, or custom recipients. |
 | `gog_email_resolve` | `jobId`, `note`; optional `disposition` | Reconcile an interrupted/failed execution. Default `complete` closes it; `retry` requeues only unfinished work for the next poll. Confirmed replies and send receipts are retained. |
 | `gog_email_scan` | `from`, `to` | Apply historical deletions, as described below. |
 | `gog_email_policy_preview` | Optional candidate `policy`, `settings`, `query` | Real reads/inference in an isolated state snapshot; projected labels, routing, Trash and wakes only. No agent runs or production changes. |
