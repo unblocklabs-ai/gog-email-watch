@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/gog-email-watch",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "license": "MIT",
   "description": "Label-first Gmail triage, configurable mailbox routing and approved-sender agent workflows through gog.",
   "type": "module",
@@ -14,6 +14,7 @@
   "files": [
     "dist",
     "openclaw.plugin.json",
+    "ooda.plugin.json",
     "README.md"
   ],
   "openclaw": {
@@ -55,9 +56,13 @@
     "tiktoken": "^1.0.22"
   },
   "peerDependencies": {
+    "@unblocklabs/ooda-sdk": ">=0.0.44",
     "openclaw": ">=2026.9.9"
   },
   "peerDependenciesMeta": {
+    "@unblocklabs/ooda-sdk": {
+      "optional": true
+    },
     "openclaw": {
       "optional": true
     }
@@ -65,6 +70,7 @@
   "devDependencies": {
     "@openclaw/plugin-inspector": "0.3.26",
     "@types/node": "^22.19.0",
+    "@unblocklabs/ooda-sdk": "^0.0.47",
     "ajv": "^8.20.0",
     "openclaw": "2026.9.9",
     "tsx": "^4.20.6",
