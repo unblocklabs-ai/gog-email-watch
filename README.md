@@ -561,6 +561,12 @@ host/provider/platform constraints.
 | `gogTimeoutSeconds` | Number > 0; `90` | Timeout for each subsequent gog subprocess. |
 | `agentWaitTimeoutSeconds` | Number > 0; `660` | Maximum observation-call duration, sliced to at most 10 seconds for shutdown responsiveness. Pending runs, observation timeouts and retryable transport errors renew observation; this is not a total job runtime deadline. |
 | `gogMaxOutputBytes` | Integer >= 1; `10485760` (10 MiB) | Maximum buffered output from each gog subprocess. |
+| `gogReadConcurrency` | Integer >= 0; `4` | Maximum concurrent Gmail read subprocesses (`0` disables the cap). Separate from classification `concurrency` so bursts stay under Gmail's 250 quota-units/sec per-user limit. |
+| `labelCacheTtlSeconds` | Number >= 0; `300` | Seconds to cache the Gmail labels catalog in memory (`0` disables caching). Invalidated automatically on label creation or modify failures. |
+| `ruleCacheTtlSeconds` | Number >= 0 or `null`; `null` | Seconds to reuse discovered label-rule memberships before re-querying Gmail (`null` inherits `pollIntervalSeconds`, `0` disables reuse). Cleared whenever an agent run finishes so queued jobs re-verify mutable rules. |
+| `rateLimitBackoffSeconds` | Number >= 0; `60` | Initial backoff in seconds after Gmail rate-limit (exit `7`) or retryable (exit `8`) errors (`0` disables pausing). Persisted across restarts and schedules an automatic wakeup. |
+| `rateLimitMaxBackoffSeconds` | Number >= 0; `300` | Upper bound in seconds for exponential Gmail rate-limit backoff (`0` disables exponential growth beyond `rateLimitBackoffSeconds`). |
+| `jobRetryBackoffSeconds` | Number >= 0 or `null`; `null` | Delay in seconds before retrying a queued wake job whose pre-dispatch lookup failed (`null` inherits `retryDelaySeconds`, `0` retries without head-of-line delay). |
 | `discoveryOverlapSeconds` | Number >= 0; `600` | New-mail discovery overlap behind the previous poll. |
 | `reconcileIntervalSeconds` | Number > 0; `3600` | Interval between wider new-mail discovery checks. |
 | `reconcileLookbackSeconds` | Number >= 0 or `null`; `null` | By default, covers the full rolling age window in triage (all Inbox mail when `maxAgeDays` is `null`), or 7 days in responder mode. A number explicitly overrides the lookback; age and responder activation cutoffs still apply. |

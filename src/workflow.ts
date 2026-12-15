@@ -91,9 +91,17 @@ export function createMailWorkflow(options: WorkflowOptions) {
   const abort = new AbortController();
   const state = new MailState(stateDir);
   const policies = createPolicyStore(config, state);
-  const mail = options.mail ?? new GogMailClient(config, abort.signal, policies.settings);
+  let wakeupTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakeupTimerAt = 0;
+  const gogClient = options.mail ? undefined : new GogMailClient(config, abort.signal, policies.settings, {
+    getMeta: key => state.meta(key),
+    setMeta: (key, value) => state.setMeta(key, value),
+    onQuotaReset: resetAt => scheduleWakeup(resetAt),
+  });
+  const mail: MailClient = options.mail ?? gogClient!;
   const triage = createTriage({ config, state, mail, policies, signal: abort.signal,
-    mutate: work => withMailbox("mutation", work), selected: matchesSelection, matchesRule,
+    mutate: work => withMailbox("mutation", work), selected: matchesSelection,
+    matchesRule: (id, label, thread) => matchesRule(id, label, false, thread),
     decisions: options.decisions, decisionModel: options.decisionModel });
   let timer: ReturnType<typeof setInterval> | undefined;
   let polling = 0;
@@ -105,6 +113,8 @@ export function createMailWorkflow(options: WorkflowOptions) {
   let labeling = false;
   let completing = false;
   const ruleMembers = new Map<string, Set<string>>();
+  const ruleMembersUpdatedAt = new Map<string, number>();
+  const jobRetryAt = new Map<string, number>();
   const inFlightSelections = new Map<string, Promise<Map<string, string>>>();
   let stopped = false;
   let closed = false;
@@ -230,14 +240,41 @@ export function createMailWorkflow(options: WorkflowOptions) {
     return [match.query ?? policies.settings().triageQuery, ...(senders.length ? [`(${senders.join(" OR ")})`] : [])]
       .filter(part => part.trim()).map(part => `(${part})`).join(" ");
   }
-  async function matchesRule(id: string, label: RuntimeLabel, fresh = false) {
+  function isLocalInboxSenderRule(label: RuntimeLabel): boolean {
+    const match = label.match;
+    if (!match || (!match.senders?.length && !match.domains?.length)) return false;
+    const scope = match.query ?? policies.settings().triageQuery;
+    return scope.trim() === "in:inbox";
+  }
+  function isRuleFresh(key: string): boolean {
+    const ttlMs = policies.settings().ruleCacheTtlSeconds * 1000;
+    if (ttlMs <= 0) return false;
+    const updated = ruleMembersUpdatedAt.get(key);
+    return updated !== undefined && Date.now() - updated < ttlMs;
+  }
+  async function matchesRule(id: string, label: RuntimeLabel, fresh = false, thread?: GmailThread) {
     const row = state.message(id);
     if (!row) return false;
     for (const part of ruleParts(label)) {
       if (part.match?.senders?.length && !part.match.senders.includes(row.sender) ||
         part.match?.domains?.length && !part.match.domains.includes(row.sender.split("@")[1])) continue;
       const key = ruleKey(part);
-      const members = fresh || !ruleMembers.has(key) ? new Set((await selectedMessages(ruleQuery(part), undefined, !fresh)).keys()) : ruleMembers.get(key);
+      if (isLocalInboxSenderRule(part)) {
+        const currentThread = thread?.id === row.thread_id ? thread : await mail.getThread(row.thread_id);
+        const target = currentThread.messages.find(message => message.id === id);
+        if (!target || !target.labelIds.includes("INBOX") ||
+          target.labelIds.some(l => ["SPAM", "TRASH", "SENT", "DRAFT"].includes(l)) ||
+          Number(target.internalDate) < mailCutoff(policies.settings().maxAgeDays)) continue;
+        const sender = senderAddress(target);
+        if (part.match?.senders?.length && !part.match.senders.includes(sender)) continue;
+        if (part.match?.domains?.length && !part.match.domains.includes(sender.split("@")[1])) continue;
+        if (!part.match?.newOnly) return true;
+        const since = Number(state.meta(`label_since:${key}`) ?? part.since ?? Date.now());
+        const entered = Number(state.db.prepare("SELECT entered FROM label_matches WHERE rule=? AND id=?").get(key, id)?.entered ?? 0);
+        if (Number(target.internalDate) >= since || entered >= since) return true;
+        continue;
+      }
+      const members = fresh || !ruleMembers.has(key) ? new Set((await selectedMessages(ruleQuery(part), undefined, true)).keys()) : ruleMembers.get(key);
       if (!members?.has(id)) continue;
       if (!part.match?.newOnly) return true;
       const since = Number(state.meta(`label_since:${key}`) ?? part.since ?? Date.now());
@@ -246,31 +283,43 @@ export function createMailWorkflow(options: WorkflowOptions) {
     }
     return false;
   }
-  async function matchesSelection(id: string, options?: { fresh?: boolean; thread?: GmailThread }): Promise<boolean> {
+  async function matchesSelection(id: string, options?: { fresh?: boolean; thread?: GmailThread; triageSelection?: ReadonlyMap<string, string> }): Promise<boolean> {
     const fresh = options?.fresh ?? true;
     const query = policies.settings().triageQuery;
+    let resolvedThread = options?.thread;
     // The default predicate is directly observable in the fresh thread, without
     // another page walk. Arbitrary Gmail syntax remains Gmail's responsibility.
     if (query.trim() === "in:inbox") {
       const row = state.message(id);
       if (!row) return false;
-      const thread = options?.thread?.id === row.thread_id ? options.thread : await mail.getThread(row.thread_id);
-      const target = thread.messages.find(message => message.id === id);
+      resolvedThread = resolvedThread?.id === row.thread_id ? resolvedThread : await mail.getThread(row.thread_id);
+      const target = resolvedThread.messages.find(message => message.id === id);
       if (config.triage && target?.labelIds.includes("INBOX")) return true;
-    } else if (config.triage && (await selectedMessages(query, undefined, !fresh)).has(id)) return true;
+    } else if (config.triage) {
+      const selection = options?.triageSelection ?? await selectedMessages(query, undefined, true);
+      if (selection.has(id)) return true;
+    }
     for (const label of policies.get().labels) {
-      if (label.match && await matchesRule(id, label, fresh)) return true;
+      if (label.match && await matchesRule(id, label, fresh, resolvedThread)) return true;
     }
     return false;
   }
 
+  function cancelEmptyQueuedJobs() {
+    state.db.prepare(`UPDATE jobs SET status='completed',finished=?,message_ids='[]',reason='all messages superseded or detached'
+      WHERE thread_id='triage' AND status='queued'
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.job_id=jobs.id AND m.status='processing')`).run(seconds());
+  }
+
   function rememberMessages(messages: Iterable<{ id: string; threadId: string }>) {
     const insert = state.db.prepare("INSERT OR IGNORE INTO messages(id,thread_id,received,sender,status,discovered) VALUES (?,?,0,'','pending',?)");
+    const repend = state.db.prepare(`UPDATE messages SET status='pending',due=0
+      WHERE id=? AND status='ignored' AND job_id IS NULL
+        AND reason IN ('no longer in the triage selection','message absent from Gmail thread','message-no-longer-present','excluded-label')`);
     for (const item of messages) {
       if (!isGmailId(item.id) || !isGmailId(item.threadId)) throw new Error("invalid Gmail identifiers");
       insert.run(item.id, item.threadId, seconds());
-      if (config.triage)
-        state.db.prepare("UPDATE messages SET status='pending',due=0 WHERE id=? AND status='ignored' AND job_id IS NULL").run(item.id);
+      if (config.triage) repend.run(item.id);
     }
   }
 
@@ -282,19 +331,24 @@ export function createMailWorkflow(options: WorkflowOptions) {
     }
   }
 
-  async function discoverRules() {
+  async function discoverRules(reconcile: boolean) {
     const visited = new Set<string>();
+    const inboxDiscovered = !!config.triage && policies.settings().triageQuery.trim() === "in:inbox";
     for (const label of policies.get().labels.filter(label => label.match).flatMap(ruleParts)) {
       const key = ruleKey(label);
       if (visited.has(key)) continue;
       visited.add(key);
       const since = Number(state.meta(`label_since:${key}`) ?? 0);
       if (!since || (label.since ?? 0) > since) state.setMeta(`label_since:${key}`, label.since ?? Date.now());
+      const baselined = state.meta(`label_baseline:${key}`) === "1";
+      // Sender/domain in:inbox rules are evaluated locally against discovered
+      // inbox threads; full-window search only runs on bootstrap and reconcile.
+      if (inboxDiscovered && baselined && !reconcile && isLocalInboxSenderRule(label)) continue;
       const matches = await selectedMessages(ruleQuery(label));
       ruleMembers.set(key, new Set(matches.keys()));
+      ruleMembersUpdatedAt.set(key, Date.now());
       const previous = new Map(state.db.prepare("SELECT id,entered FROM label_matches WHERE rule=?").all(key)
         .map(row => [String(row.id), Number(row.entered)]));
-      const baselined = state.meta(`label_baseline:${key}`) === "1";
       state.transaction(() => {
         rememberMessages([...matches].map(([id, threadId]) => ({ id, threadId })));
         state.db.prepare("DELETE FROM label_matches WHERE rule=?").run(key);
@@ -306,6 +360,7 @@ export function createMailWorkflow(options: WorkflowOptions) {
              (status='processing' AND job_id IN (SELECT id FROM jobs WHERE thread_id='triage' AND status='queued')))`)
             .run(id);
         }
+        cancelEmptyQueuedJobs();
         state.setMeta(`label_baseline:${key}`, "1");
       });
     }
@@ -342,20 +397,24 @@ export function createMailWorkflow(options: WorkflowOptions) {
         }
         if (!config.triage || settings.triageQuery.trim() === "in:inbox")
           await discover(Math.max(after, Math.floor(oldest / 1000)), config.triage ? "inbox" : "approved");
-        await discoverRules();
+        await discoverRules(reconcile);
       });
       state.setMeta("last_poll", now);
       if (reconcile) state.setMeta("last_reconcile", now);
       state.setMeta("last_poll_error", "");
+      if ((gogClient?.quotaResetAtMs() ?? 0) <= Date.now()) jobRetryAt.clear();
       state.db.prepare("UPDATE messages SET status='pending' WHERE status='deferred' AND due<=?").run(now);
       // New evidence replaces waiting work for the whole conversation. Detaching
       // undispatched reservations leaves running/completed jobs untouched.
-      state.db.prepare(`UPDATE messages SET status='pending',due=0
-        WHERE thread_id IN (SELECT thread_id FROM messages WHERE status='pending' AND due<=?)
-          AND thread_id NOT IN (SELECT value FROM json_each(?))
-          AND (status IN ('pending','queue','wake') OR (status='processing' AND job_id IN
-            (SELECT id FROM jobs WHERE thread_id='triage' AND status='queued')))`
-      ).run(now, JSON.stringify([...workers.values()].flatMap(worker => worker.threadIds)));
+      state.transaction(() => {
+        state.db.prepare(`UPDATE messages SET status='pending',due=0
+          WHERE thread_id IN (SELECT thread_id FROM messages WHERE status='pending' AND due<=?)
+            AND thread_id NOT IN (SELECT value FROM json_each(?))
+            AND (status IN ('pending','queue','wake') OR (status='processing' AND job_id IN
+              (SELECT id FROM jobs WHERE thread_id='triage' AND status='queued')))`
+        ).run(now, JSON.stringify([...workers.values()].flatMap(worker => worker.threadIds)));
+        cancelEmptyQueuedJobs();
+      });
       const pending = state.db.prepare("SELECT * FROM messages WHERE status='pending' AND due<=? ORDER BY discovered,id").all(now) as unknown as StoredMessage[];
       // Every label rule gets its turn before any worker awaits Jev. Both
       // passes persist the same plans and feed the same durable wake queue.
@@ -459,9 +518,19 @@ export function createMailWorkflow(options: WorkflowOptions) {
         const transcript = renderThread(thread);
         for (const row of result.rows) writeFileSync(join(folder, `${row.id}.md`), transcript);
       }
+      let postThread: GmailThread | undefined;
+      let postTriageSelection: Map<string, string> | undefined;
+      if (result.action !== "delete" && result.source !== "rules" && result.rows.length) {
+        const currentQuery = policies.settings().triageQuery;
+        postThread = await mail.getThread(thread.id);
+        if (config.triage && currentQuery.trim() !== "in:inbox") {
+          postTriageSelection = await selectedMessages(currentQuery, undefined, true);
+        }
+      }
       for (const row of result.rows) {
         try {
-          if (result.action !== "delete" && !(await matchesSelection(row.id, result.source === "rules" ? { fresh: false, thread } : { fresh: true }))) {
+          if (result.action !== "delete" && !(await matchesSelection(row.id,
+            result.source === "rules" ? { fresh: false, thread } : { fresh: false, thread: postThread, triageSelection: postTriageSelection }))) {
             results.set(row.id, { status: "ignored", reason: "no longer in the triage selection" });
             continue;
           }
@@ -627,23 +696,75 @@ ${replyGuidance()}
 Use gog_email_context for the authorized job snapshot. If work is finished without a reply, call gog_email_complete with an honest summary. Use gog_email_defer only when a specific future retry is useful; it does not acknowledge an external handoff. If no reply or action is warranted, call gog_email_skip. If blocked, provide an honest useful reply to the approved sender when appropriate.`;
   }
 
-  const processNext = AsyncResource.bind(async (): Promise<void> => {
+  function scheduleWakeup(atMs: number) {
+    if (stopped || !timer) return;
+    const target = Math.max(Date.now() + 10, atMs);
+    if (wakeupTimer && wakeupTimerAt <= target) return;
+    if (wakeupTimer) clearTimeout(wakeupTimer);
+    wakeupTimerAt = target;
+    wakeupTimer = setTimeout(() => {
+      wakeupTimer = undefined;
+      wakeupTimerAt = 0;
+      if (stopped) return;
+      if (state.meta("last_poll_error")) {
+        void poll().catch(error => logger?.error(`gog-email-watch: poll failed: ${safeError(error)}`));
+      }
+      void processNext().catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`));
+      void processLabels().catch(error => logger?.error(`gog-email-watch: labeling failed: ${safeError(error)}`));
+      void processCompletions().catch(error => logger?.error(`gog-email-watch: completion labels failed: ${safeError(error)}`));
+    }, Math.max(10, target - Date.now()));
+    wakeupTimer.unref?.();
+  }
+
+  const processNext = AsyncResource.bind(async (excludeJobIds?: ReadonlySet<string>): Promise<void> => {
     if (stopped) return;
     while (workers.size < policies.settings().agentConcurrency) {
       const busy = new Set([...workers.values()].flatMap(worker => worker.threadIds));
+      const nowMs = Date.now();
       const queued = state.db.prepare("SELECT * FROM jobs WHERE thread_id='triage' AND status='queued' ORDER BY created,id").all() as unknown as StoredJob[];
-      const wakeJob = queued.find(job => !workers.has(job.id) && jobConversations(job).every(({ target }) => !busy.has(target.thread_id)));
+      let earliestRetryAt = Infinity;
+      const wakeJob = queued.find(job => {
+        if (workers.has(job.id) || excludeJobIds?.has(job.id)) return false;
+        const retryAt = jobRetryAt.get(job.id) ?? 0;
+        if (retryAt > nowMs) {
+          if (retryAt < earliestRetryAt) earliestRetryAt = retryAt;
+          return false;
+        }
+        return jobConversations(job).every(({ target }) => !busy.has(target.thread_id));
+      });
       const first = wakeJob ? undefined : (state.db.prepare("SELECT * FROM messages WHERE status='queued' ORDER BY received,id").all() as unknown as StoredMessage[])
         .find(row => !busy.has(row.thread_id));
-      if (!wakeJob && !first) return;
+      if (!wakeJob && !first) {
+        if (Number.isFinite(earliestRetryAt)) scheduleWakeup(earliestRetryAt);
+        return;
+      }
       const key = wakeJob?.id ?? `responder:${first!.thread_id}`;
       const worker = { jobId: wakeJob?.id, threadIds: wakeJob ? jobConversations(wakeJob).map(({ target }) => target.thread_id) : [first!.thread_id] };
       workers.set(key, worker);
       void processJob(first, wakeJob, worker).catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`)).finally(() => {
         workers.delete(key);
-        // A failed pre-dispatch lookup leaves the job queued. Retry on the next poll.
-        if (!stopped && !(wakeJob && state.job(wakeJob.id)?.status === "queued"))
-          void processNext().catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`));
+        let skipIds: Set<string> | undefined;
+        if (wakeJob) {
+          const current = state.job(wakeJob.id);
+          if (current?.status === "queued") {
+            const backoffMs = Math.ceil(policies.settings().jobRetryBackoffSeconds * 1000);
+            const quotaAt = gogClient?.quotaResetAtMs() ?? 0;
+            const retryAt = Math.max(backoffMs > 0 ? Date.now() + backoffMs : 0, quotaAt);
+            if (retryAt > Date.now()) {
+              jobRetryAt.set(wakeJob.id, retryAt);
+              scheduleWakeup(retryAt);
+            }
+            skipIds = new Set(excludeJobIds ?? []);
+            skipIds.add(wakeJob.id);
+          } else {
+            jobRetryAt.delete(wakeJob.id);
+            // Any job waiting behind a completed agent run must re-verify
+            // mutable query/label rules before dispatching.
+            if (current?.started) ruleMembersUpdatedAt.clear();
+          }
+        }
+        if (!stopped)
+          void processNext(skipIds).catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`));
         if (!stopped) void processCompletions().catch(error => logger?.error(`gog-email-watch: completion labels failed: ${safeError(error)}`));
         finishStopIfIdle();
       });
@@ -774,10 +895,24 @@ Use gog_email_context for the authorized job snapshot. If work is finished witho
       return row?.status === "processing" && row.job_id === job.id && state.job(job.id)?.status === "queued";
     };
     let ids = (JSON.parse(job.message_ids) as string[]).filter(reserved).filter(id => !holdUnresolved(state.message(id)!, job.id));
-    await withMailbox("discovery", async () => {
-      for (const label of policies.get().labels.filter(label => label.match).flatMap(ruleParts))
-        ruleMembers.set(ruleKey(label), new Set((await selectedMessages(ruleQuery(label))).keys()));
-    });
+    if (!ids.length) {
+      state.db.prepare("UPDATE jobs SET message_ids='[]',status='completed',finished=? WHERE id=?").run(seconds(), job.id);
+      return;
+    }
+    const staleRules = policies.get().labels.filter(label => label.match).flatMap(ruleParts)
+      .filter(part => !isLocalInboxSenderRule(part) && !isRuleFresh(ruleKey(part)));
+    if (staleRules.length) {
+      await withMailbox("discovery", async () => {
+        const visited = new Set<string>();
+        for (const label of staleRules) {
+          const key = ruleKey(label);
+          if (visited.has(key)) continue;
+          visited.add(key);
+          ruleMembers.set(key, new Set((await selectedMessages(ruleQuery(label))).keys()));
+          ruleMembersUpdatedAt.set(key, Date.now());
+        }
+      });
+    }
     await concurrently(byThread(ids.map(id => state.message(id)!)), policies.settings().concurrency, async rows => {
         if (stopped) return;
         try {
@@ -924,6 +1059,7 @@ ${policies.settings().wakePrompt}`.trimEnd(), ["gog_email_reply", "gog_email_con
                   state.transaction(() => {
                     state.db.prepare("UPDATE messages SET status='done',reason='deleted by historical scan' WHERE id=? AND (job_id IS NULL OR job_id IN (SELECT id FROM jobs WHERE status='queued'))").run(row.id);
                     state.db.prepare("UPDATE label_work SET status='cancelled',reason='deleted by historical scan' WHERE id=?").run(row.id);
+                    cancelEmptyQueuedJobs();
                   });
                 }
                 results.set(row.id, { id: row.id, action: assessment.action === "delete" ? "delete" : "keep" });
@@ -979,6 +1115,7 @@ ${policies.settings().wakePrompt}`.trimEnd(), ["gog_email_reply", "gog_email_con
     if (stopped) throw new Error("watcher is stopped");
     const previous = policies.settings();
     const updated = policies.update(document, version, actor, settings);
+    ruleMembersUpdatedAt.clear();
     if (previous.triageQuery !== updated.settings.triageQuery) state.transaction(() => {
       state.db.prepare("DELETE FROM meta WHERE key='triage_discovered'").run();
       state.db.prepare("UPDATE messages SET status='pending',due=0 WHERE job_id IS NULL AND status IN ('skipped','ignored','queue','wake')").run();
@@ -1120,6 +1257,8 @@ ${policies.settings().wakePrompt}`.trimEnd(), ["gog_email_reply", "gog_email_con
     stopped = false;
     activate();
     schedulePoll();
+    const persistedQuotaReset = gogClient?.quotaResetAtMs() ?? 0;
+    if (persistedQuotaReset > Date.now()) scheduleWakeup(persistedQuotaReset);
     try {
       await poll();
     } catch (error) {
@@ -1148,6 +1287,9 @@ ${policies.settings().wakePrompt}`.trimEnd(), ["gog_email_reply", "gog_email_con
     abort.abort();
     if (timer) clearInterval(timer);
     timer = undefined;
+    if (wakeupTimer) clearTimeout(wakeupTimer);
+    wakeupTimer = undefined;
+    wakeupTimerAt = 0;
     finishStopIfIdle();
     if (!closed) await new Promise<void>((resolve) => stopWaiters.push(resolve));
   }

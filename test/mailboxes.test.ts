@@ -145,11 +145,118 @@ process.stdout.write(JSON.stringify({messages:[{id:'aa01',threadId:'bb01'}]}));
     const mail = new GogMailClient(parseConfig({ account: 'agent@example.com', settings: { wakeFrom: ['example.com'] }, gogPath }));
     assert.deepEqual((await mail.searchPage(100, 'next-page', 'approved', 200, 'label:Priority OR is:starred')).messages, [{ id: 'aa01', threadId: 'bb01' }]);
     const args: string[] = JSON.parse(readFileSync(queryPath, 'utf8'));
-    const query = args[args.indexOf('search') + 1];
-    assert.ok(query.includes('(label:Priority OR is:starred)'));
-    assert.ok(query.includes('after:100') && query.includes('before:200'));
-    for (const excluded of ['spam', 'trash', 'sent', 'drafts']) assert.ok(query.includes(`-in:${excluded}`));
-    assert.ok(!query.includes('in:inbox') && !query.includes('from:'));
-    assert.equal(args[args.indexOf('--page') + 1], 'next-page');
+    assert.equal(args[args.indexOf('api') + 1], 'call');
+    assert.equal(args[args.indexOf('--scope') + 1], 'https://www.googleapis.com/auth/gmail.readonly');
+    const params = JSON.parse(args[args.indexOf('--params') + 1]) as { userId: string; q: string; maxResults: number; fields: string; pageToken?: string };
+    assert.equal(params.userId, 'me');
+    assert.equal(params.maxResults, 500);
+    assert.equal(params.fields, 'messages(id,threadId),nextPageToken');
+    assert.ok(params.q.includes('(label:Priority OR is:starred)'));
+    assert.ok(params.q.includes('after:100') && params.q.includes('before:200'));
+    for (const excluded of ['spam', 'trash', 'sent', 'drafts']) assert.ok(params.q.includes(`-in:${excluded}`));
+    assert.ok(!params.q.includes('in:inbox') && !params.q.includes('from:'));
+    assert.equal(params.pageToken, 'next-page');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('GogMailClient falls back from api call on older gog, bounds read concurrency, caches labels with invalidation, and persists rate-limit backoff', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gog-email-watch-client-'));
+  const gogPath = join(dir, 'gog.mjs');
+  const logPath = join(dir, 'calls.jsonl');
+  const activePath = join(dir, 'active.txt');
+  const maxActivePath = join(dir, 'max-active.txt');
+  const statePath = join(dir, 'state.json');
+  writeFileSync(statePath, JSON.stringify({ failApi: true, labelVersion: 1, failModify: false, exitCode: 0, delayMs: 0 }));
+  writeFileSync(activePath, '0');
+  writeFileSync(maxActivePath, '0');
+  writeFileSync(gogPath, `#!${process.execPath}
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n');
+const st = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+if (st.exitCode) { process.stderr.write('simulated rate limit\\n'); process.exit(st.exitCode); }
+if (args.includes('api') && st.failApi) {
+  process.stderr.write('unknown command "api"\\n');
+  process.exit(2);
+}
+if (args.includes('api')) {
+  process.stdout.write(JSON.stringify({}));
+  process.exit(0);
+}
+if (args.includes('search')) {
+  process.stdout.write(JSON.stringify({ messages: [{ id: 'aa01', threadId: 'bb01' }] }));
+  process.exit(0);
+}
+if (args.includes('labels') && args.includes('list')) {
+  process.stdout.write(JSON.stringify({ labels: [{ id: 'Label_' + st.labelVersion, name: 'Receipts' }] }));
+  process.exit(0);
+}
+if (args.includes('modify')) {
+  if (st.failModify) { process.stderr.write('invalid label\\n'); process.exit(1); }
+  process.stdout.write(JSON.stringify({ modified: ['aa01'] }));
+  process.exit(0);
+}
+if (args.includes('thread') && args.includes('get')) {
+  const cur = Number(readFileSync(${JSON.stringify(activePath)}, 'utf8')) + 1;
+  writeFileSync(${JSON.stringify(activePath)}, String(cur));
+  const max = Math.max(cur, Number(readFileSync(${JSON.stringify(maxActivePath)}, 'utf8')));
+  writeFileSync(${JSON.stringify(maxActivePath)}, String(max));
+  if (st.delayMs) await new Promise(r => setTimeout(r, st.delayMs));
+  writeFileSync(${JSON.stringify(activePath)}, String(Math.max(0, Number(readFileSync(${JSON.stringify(activePath)}, 'utf8')) - 1)));
+  const id = args[args.indexOf('get') + 1];
+  process.stdout.write(JSON.stringify({ thread: { id, messages: [{ id: 'aa01', threadId: id, internalDate: String(Date.now()), labelIds: ['INBOX'], payload: { headers: [] } }] } }));
+  process.exit(0);
+}
+process.exit(2);
+`);
+  chmodSync(gogPath, 0o755);
+  try {
+    const meta = new Map<string, string>();
+    const quotaCallbacks: number[] = [];
+    const config = parseConfig({
+      account: 'agent@example.com',
+      domains: ['example.com'],
+      gogPath,
+      settings: { gogReadConcurrency: 2, labelCacheTtlSeconds: 60, rateLimitBackoffSeconds: 2, rateLimitMaxBackoffSeconds: 10 },
+    });
+    const hooks = {
+      getMeta: (k: string) => meta.get(k),
+      setMeta: (k: string, v: string | number) => { meta.set(k, String(v)); },
+      onQuotaReset: (at: number) => { quotaCallbacks.push(at); },
+    };
+    const mail = new GogMailClient(config, undefined, undefined, hooks);
+
+    // 1. Legacy gog rejecting `api` falls back to `gmail messages search` and remembers it.
+    assert.deepEqual((await mail.searchPage(100, undefined, 'inbox')).messages, [{ id: 'aa01', threadId: 'bb01' }]);
+    assert.deepEqual((await mail.searchPage(100, undefined, 'inbox')).messages, [{ id: 'aa01', threadId: 'bb01' }]);
+    const calls = () => readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]);
+    assert.equal(calls().filter(c => c.includes('api')).length, 1, 'fallback must be remembered without re-probing api on every search');
+
+    // 2. Fresh client with raw api call treats omitted `messages` key as [].
+    writeFileSync(statePath, JSON.stringify({ failApi: false, labelVersion: 1, failModify: false, exitCode: 0, delayMs: 0 }));
+    const rawMail = new GogMailClient(config, undefined, undefined, hooks);
+    assert.deepEqual((await rawMail.searchPage(100, undefined, 'inbox')).messages, []);
+
+    // 3. Label catalog caches within TTL and invalidates after failed modify().
+    assert.equal(await rawMail.labelId('Receipts'), 'Label_1');
+    assert.equal(await rawMail.labelId('Receipts'), 'Label_1');
+    const listCallsBefore = calls().filter(c => c.includes('labels') && c.includes('list')).length;
+    assert.equal(listCallsBefore, 1, 'label catalog should be served from TTL cache');
+    writeFileSync(statePath, JSON.stringify({ failApi: false, labelVersion: 2, failModify: true, exitCode: 0, delayMs: 0 }));
+    await assert.rejects(() => rawMail.modify(['aa01'], ['Label_1'], []));
+    assert.equal(await rawMail.labelId('Receipts'), 'Label_2', 'failed modify must invalidate cached label catalog');
+
+    // 4. Read semaphore bounds concurrent getThread subprocesses to gogReadConcurrency=2.
+    writeFileSync(statePath, JSON.stringify({ failApi: false, labelVersion: 2, failModify: false, exitCode: 0, delayMs: 60 }));
+    await Promise.all(['bb01', 'bb02', 'bb03', 'bb04', 'bb05', 'bb06'].map(id => rawMail.getThread(id)));
+    assert.ok(Number(readFileSync(maxActivePath, 'utf8')) <= 2, `expected <= 2 concurrent reads, got ${readFileSync(maxActivePath, 'utf8')}`);
+
+    // 5. Exit 7 / 8 records persisted backoff, fires onQuotaReset, and survives client recreation.
+    writeFileSync(statePath, JSON.stringify({ failApi: false, labelVersion: 2, failModify: false, exitCode: 8, delayMs: 0 }));
+    await assert.rejects(() => rawMail.searchPage(100, undefined, 'inbox'), /retryable error \(8\)/);
+    assert.equal(quotaCallbacks.length, 1);
+    assert.ok(Number(meta.get('gmail_quota_reset_at')) > Date.now());
+    const recreated = new GogMailClient(config, undefined, undefined, hooks);
+    assert.ok(recreated.quotaResetAtMs() > Date.now(), 'persisted quota backoff must survive client recreation');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

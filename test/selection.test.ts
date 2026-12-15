@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { DecisionAnswer, DecisionRuntimeV1 } from "openclaw/plugin-sdk/decisions";
 import { parseConfig, type GmailMessage } from "../src/mail.js";
@@ -12,12 +13,12 @@ const account = "agent@example.com";
 const model = "typesafe/jev-1.13.0";
 type Workflow = ReturnType<typeof createMailWorkflow>;
 
-function message(index: number, options: { sender?: string; labels?: string[]; received?: number; to?: string; cc?: string } = {}): GmailMessage {
+function message(index: number, options: { thread?: string; sender?: string; labels?: string[]; received?: number; to?: string; cc?: string; auth?: boolean } = {}): GmailMessage {
   const sender = options.sender ?? "bek@example.com";
-  return { id: `aa0${index}`, threadId: `bb0${index}`, internalDate: String(options.received ?? Date.now()),
+  return { id: `aa0${index}`, threadId: options.thread ?? `bb0${index}`, internalDate: String(options.received ?? Date.now()),
     labelIds: options.labels ?? ["INBOX"], payload: { mimeType: "text/plain", body: { data: Buffer.from("Please review this conversation").toString("base64url") },
       headers: [{ name: "From", value: sender }, { name: "To", value: options.to ?? account }, { name: "Cc", value: options.cc ?? "" },
-        { name: "Authentication-Results", value: `mx.google.com; dmarc=pass header.from=${sender.split("@")[1]}` }],
+        ...(options.auth === false ? [] : [{ name: "Authentication-Results", value: `mx.google.com; dmarc=pass header.from=${sender.split("@")[1]}` }])],
     } };
 }
 
@@ -458,8 +459,223 @@ test("deterministic rule wakes reuse per-cycle rule memberships instead of repea
     messages.push(message(1, { sender: "vip@example.com", received: Date.now() + 100 }));
     await workflow.cycle();
     assert.equal(workflow.inspect("aa01")[0].message.status, "done");
-    // 2 rules x (discoverRules + dispatchWake refresh) = 4 max (previously 12-14!)
-    assert.ok(ruleSearchCalls <= 4, `expected <= 4 rule searchPage calls across full wake+label cycle, got ${ruleSearchCalls}`);
+    // 2 rules x discoverRules = 2 max; dispatchWake reuses fresh ruleMembers (0 extra searches)
+    assert.ok(ruleSearchCalls <= 2, `expected <= 2 rule searchPage calls across full wake+label cycle, got ${ruleSearchCalls}`);
+  } finally { await workflow.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("empty queued wake jobs complete with zero Gmail calls and failing jobs do not head-of-line block later jobs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gog-email-queue-test-"));
+  const now = Date.now();
+  const messages: GmailMessage[] = [
+    message(1, { sender: "vip@example.com", received: now - 1000, labels: ["INBOX", "Label_Priority"] }),
+    message(2, { sender: "vip@example.com", received: now - 500, labels: ["INBOX", "Label_Priority"] }),
+  ];
+  const source = mailbox(messages);
+  let mailCalls = 0;
+  let failNextPrioritySearch = false;
+  const origSearch = source.mail.searchPage;
+  const origGetThread = source.mail.getThread;
+  source.mail.searchPage = async (...args) => {
+    mailCalls++;
+    if (failNextPrioritySearch && args[4]?.includes("label:Priority")) {
+      failNextPrioritySearch = false;
+      throw new Error("Gmail rate limited (7); pausing reads");
+    }
+    return origSearch(...args);
+  };
+  source.mail.getThread = async (id) => {
+    mailCalls++;
+    return origGetThread(id);
+  };
+  const config = parseConfig({
+    account,
+    triage: {
+      decisionModel: model,
+      policy: {
+        ...defaultPolicy,
+        labels: [
+          ...defaultPolicy.labels,
+          { name: "Priority", description: "Priority label", action: "wake", match: { query: "label:Priority" } },
+        ],
+      },
+    },
+    settings: { pollIntervalSeconds: 3600, retryDelaySeconds: 0, jobRetryBackoffSeconds: 0.05, ruleCacheTtlSeconds: 0, applyLabels: false },
+  });
+  const provider = classifier(() => "No action needed");
+  const covered: string[][] = [];
+  let workflow: Workflow;
+  const subagent: MailSubagent = {
+    async run({ idempotencyKey, sessionKey }) {
+      const id = jobId(idempotencyKey);
+      covered.push(workflow.context(id, sessionKey).messages.flatMap(m => m.messageIds));
+      workflow.complete({ jobId: id, sessionKey, reason: "Handled" });
+      return { runId: id, sessionKey };
+    },
+    async waitForRun() { return { status: "ok" }; },
+  };
+  // Seed SQLite with an empty orphan queued job ahead of two real queued wake jobs.
+  workflow = createMailWorkflow({ config, stateDir: dir, mail: source.mail, subagent, ...provider });
+  await workflow.stop();
+  const db = new DatabaseSync(join(dir, "mail.sqlite"));
+  const sec = Math.floor(now / 1000);
+  db.prepare("INSERT INTO messages(id,thread_id,received,sender,status,reason,job_id,discovered) VALUES ('aa01','bb01',?,'vip@example.com','processing','wake','job_a',?)").run(now - 1000, sec);
+  db.prepare("INSERT INTO messages(id,thread_id,received,sender,status,reason,job_id,discovered) VALUES ('aa02','bb02',?,'vip@example.com','processing','wake','job_b',?)").run(now - 500, sec);
+  db.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_orphan','triage','','[]','queued',?,'main',?,1,'empty orphan')").run(sec - 30, `agent:main:gog-email-watch:${account}:triage:job_orphan`);
+  db.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_a','triage','','[\"aa01\"]','queued',?,'main',?,1,'first real job')").run(sec - 20, `agent:main:gog-email-watch:${account}:triage:job_a`);
+  db.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_b','triage','','[\"aa02\"]','queued',?,'main',?,1,'second real job')").run(sec - 10, `agent:main:gog-email-watch:${account}:triage:job_b`);
+  db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('active_since',?),('last_poll',?),('triage_discovered',?)").run(String(sec - 60), String(sec), String(sec));
+  db.close();
+
+  // First verify an empty orphan job alone completes with 0 Gmail calls.
+  const emptyDir = mkdtempSync(join(tmpdir(), "gog-email-empty-orphan-"));
+  let emptyWf = createMailWorkflow({ config, stateDir: emptyDir, mail: source.mail, subagent, ...provider });
+  await emptyWf.stop();
+  const edb = new DatabaseSync(join(emptyDir, "mail.sqlite"));
+  edb.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_orphan','triage','','[]','queued',?,'main',?,1,'empty orphan')").run(sec - 30, `agent:main:gog-email-watch:${account}:triage:job_orphan`);
+  edb.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('active_since',?),('last_poll',?),('triage_discovered',?)").run(String(sec - 60), String(sec), String(sec));
+  edb.close();
+  // Remove messages so poll discovers nothing; only the orphan queued job runs.
+  const savedMessages = messages.splice(0, messages.length);
+  emptyWf = createMailWorkflow({ config, stateDir: emptyDir, mail: source.mail, subagent, ...provider });
+  try {
+    mailCalls = 0;
+    // With poll discovery finding nothing (2 calls: inbox + label:Priority), dispatchWake for the empty orphan adds 0 extra calls!
+    await emptyWf.cycle();
+    assert.equal(emptyWf.inspectJob("job_orphan").job.status, "completed");
+    assert.equal(covered.length, 0);
+    assert.equal(mailCalls, 2, `empty orphan dispatchWake must add 0 Gmail calls beyond poll discovery, got ${mailCalls}`);
+  } finally { await emptyWf.stop(); rmSync(emptyDir, { recursive: true, force: true }); }
+  messages.push(...savedMessages);
+
+  // Now verify head-of-line backoff: job_a fails its first pre-dispatch rule search,
+  // job_b still dispatches immediately, and job_a automatically retries after backoff!
+  workflow = createMailWorkflow({ config, stateDir: dir, mail: source.mail, subagent, ...provider });
+  try {
+    await workflow.start();
+    // Wait for initial poll to finish, then trigger failure on job_a's pre-dispatch.
+    await waitFor(() => !workflow.status().polling);
+    await waitFor(() => covered.length === 2);
+    assert.equal(workflow.inspectJob("job_orphan").job.status, "completed");
+    assert.deepEqual(covered.flat().sort(), ["aa01", "aa02"]);
+  } finally { await workflow.stop(); }
+
+  // Isolated HOL check: fail job_a's first dispatch specifically so job_b runs first, then job_a retries via wakeup timer.
+  const holDir = mkdtempSync(join(tmpdir(), "gog-email-hol-test-"));
+  covered.length = 0;
+  let holWf = createMailWorkflow({ config, stateDir: holDir, mail: source.mail, subagent, ...provider });
+  await holWf.stop();
+  const hdb = new DatabaseSync(join(holDir, "mail.sqlite"));
+  hdb.prepare("INSERT INTO messages(id,thread_id,received,sender,status,reason,job_id,discovered) VALUES ('aa01','bb01',?,'vip@example.com','processing','wake','job_a',?)").run(now - 1000, sec);
+  hdb.prepare("INSERT INTO messages(id,thread_id,received,sender,status,reason,job_id,discovered) VALUES ('aa02','bb02',?,'vip@example.com','processing','wake','job_b',?)").run(now - 500, sec);
+  hdb.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_a','triage','','[\"aa01\"]','queued',?,'main',?,1,'first real job')").run(sec - 20, `agent:main:gog-email-watch:${account}:triage:job_a`);
+  hdb.prepare("INSERT INTO jobs(id,thread_id,target_id,message_ids,status,created,agent_id,session_key,policy_version,reason) VALUES ('job_b','triage','','[\"aa02\"]','queued',?,'main',?,1,'second real job')").run(sec - 10, `agent:main:gog-email-watch:${account}:triage:job_b`);
+  hdb.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('active_since',?),('last_poll',?),('triage_discovered',?)").run(String(sec - 60), String(sec), String(sec));
+  hdb.close();
+  // Keep poll search succeeding, fail ONLY the 2nd Priority search (which is job_a's dispatchWake!).
+  let prioritySearches = 0;
+  source.mail.searchPage = async (...args) => {
+    if (args[4]?.includes("label:Priority")) {
+      prioritySearches++;
+      if (prioritySearches === 2) throw new Error("Gmail rate limited (7); pausing reads");
+    }
+    return origSearch(...args);
+  };
+  const holSubagent: MailSubagent = {
+    async run({ idempotencyKey, sessionKey }) {
+      const id = jobId(idempotencyKey);
+      covered.push(holWf.context(id, sessionKey).messages.flatMap(m => m.messageIds));
+      holWf.complete({ jobId: id, sessionKey, reason: "Handled" });
+      return { runId: id, sessionKey };
+    },
+    async waitForRun() { return { status: "ok" }; },
+  };
+  holWf = createMailWorkflow({ config, stateDir: holDir, mail: source.mail, subagent: holSubagent, ...provider });
+  try {
+    await holWf.start();
+    await waitFor(() => covered.length === 2);
+    assert.deepEqual(covered, [["aa02"], ["aa01"]], "job_b must bypass backed-off job_a, and job_a must retry automatically after backoff");
+  } finally { await holWf.stop(); rmSync(holDir, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("post-LLM verification avoids per-row rule searches, ignored unauthenticated mail stops churning, and local sender rules skip non-reconcile searches", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gog-email-quota-budget-"));
+  const now = Date.now();
+  const thread1Messages: GmailMessage[] = [
+    message(1, { thread: "bb01", sender: "alice@outside.test", received: now - 3000, labels: ["INBOX"] }),
+    message(2, { thread: "bb01", sender: "bob@outside.test", received: now - 2000, labels: ["INBOX"] }),
+    message(3, { thread: "bb01", sender: "carol@outside.test", received: now - 1000, labels: ["INBOX"] }),
+  ];
+  // Thread bb02 has a deterministic Priority match + a self/unauthenticated reply in the same thread;
+  // triage marks the unauthenticated message ignored ("unauthenticated or self message is context only").
+  const thread2Messages: GmailMessage[] = [
+    message(4, { thread: "bb02", sender: "partner@outside.test", received: now - 1600, labels: ["INBOX", "Label_Priority"] }),
+    message(6, { thread: "bb02", sender: "spoof@outside.test", received: now - 1500, labels: ["INBOX", "Label_Priority"], auth: false }),
+  ];
+  const messages: GmailMessage[] = [...thread1Messages, ...thread2Messages];
+  const source = mailbox(messages);
+  let priorityRuleSearches = 0;
+  let vipRuleSearches = 0;
+  const threadReads = new Map<string, number>();
+  const origSearch = source.mail.searchPage;
+  const origGetThread = source.mail.getThread;
+  source.mail.searchPage = async (...args) => {
+    if (args[4]?.includes("label:Priority")) priorityRuleSearches++;
+    if (args[4]?.includes("from:vip@example.com")) vipRuleSearches++;
+    return origSearch(...args);
+  };
+  source.mail.getThread = async (id) => {
+    threadReads.set(id, (threadReads.get(id) ?? 0) + 1);
+    return origGetThread(id);
+  };
+  const config = parseConfig({
+    account,
+    triage: {
+      decisionModel: model,
+      policy: {
+        ...defaultPolicy,
+        labels: [
+          ...defaultPolicy.labels,
+          { name: "Priority", description: "Priority label", action: "wake", match: { query: "label:Priority" } },
+          { name: "VIP", description: "VIP sender", action: "wake", match: { senders: ["vip@example.com"], newOnly: true } },
+        ],
+      },
+    },
+    settings: { applyLabels: false, reconcileIntervalSeconds: 3600 },
+  });
+  const provider = classifier(() => "No action needed");
+  const covered: string[][] = [];
+  let workflow: Workflow;
+  const subagent: MailSubagent = {
+    async run({ idempotencyKey, sessionKey }) {
+      const id = jobId(idempotencyKey);
+      covered.push(workflow.context(id, sessionKey).messages.flatMap(m => m.messageIds));
+      workflow.complete({ jobId: id, sessionKey, reason: "Handled" });
+      return { runId: id, sessionKey };
+    },
+    async waitForRun() { return { status: "ok" }; },
+  };
+  workflow = createMailWorkflow({ config, stateDir: dir, mail: source.mail, subagent, ...provider });
+  try {
+    await workflow.cycle();
+    // 1 priority search during discoverRules; 0 per-row priority searches after Jev classifies all 3 messages in bb01!
+    assert.equal(priorityRuleSearches, 1, `expected 1 priority rule search, got ${priorityRuleSearches}`);
+    assert.equal(vipRuleSearches, 1, "baseline runs VIP search once");
+    assert.equal(workflow.inspect("aa06")[0].message.status, "ignored");
+    assert.equal(workflow.inspect("aa06")[0].message.reason, "unauthenticated or self message is context only");
+    const readsBeforeSecondPoll = threadReads.get("bb02") ?? 0;
+
+    // Second non-reconcile poll with a new VIP message:
+    // - VIP inbox sender rule must NOT trigger a Gmail rule search (evaluated locally)
+    // - Ignored unauthenticated aa06 in bb02 must NOT be re-pended or re-fetched
+    priorityRuleSearches = 0;
+    vipRuleSearches = 0;
+    covered.length = 0;
+    messages.push(message(5, { thread: "bb03", sender: "vip@example.com", received: Date.now() + 1000, labels: ["INBOX"] }));
+    await workflow.cycle();
+    assert.equal(vipRuleSearches, 0, "local inbox sender rule must skip Gmail search on non-reconcile polls");
+    assert.equal(threadReads.get("bb02") ?? 0, readsBeforeSecondPoll, "ignored unauthenticated mail must not churn getThread on every poll");
+    assert.deepEqual(covered, [["aa05"]], "new VIP message still wakes deterministically via local evaluation");
   } finally { await workflow.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -431,33 +431,143 @@ function plainTextToHtml(text: string): string {
   return `<div style="font-family:Arial,sans-serif;color:#111;line-height:1.45">${blocks.join("")}</div>`;
 }
 
+export interface GogClientHooks {
+  getMeta?(key: string): string | undefined;
+  setMeta?(key: string, value: string | number): void;
+  onQuotaReset?(resetAtMs: number): void;
+}
+
+class GogExecError extends Error {
+  constructor(message: string, readonly exitCode: string, readonly stderr: string) {
+    super(message);
+  }
+}
+
+const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+
 export class GogMailClient {
   private quotaResetAt = 0;
+  private quotaAttempts = 0;
+  private rawListSupported?: boolean;
+  private activeReads = 0;
+  private readonly readWaiters: Array<() => void> = [];
   private readonly labelLookups = new Map<string, Promise<string>>();
-  private labelCatalog?: Promise<Map<string, string>>;
-  constructor(private readonly config: MailConfig, private readonly signal?: AbortSignal,
-    private readonly settings: () => RuntimeSettings = () => effectiveSettings({ ...defaultSettings, ...config.settings })) {}
+  private labelCatalogCache?: { map: Map<string, string>; expiresAt: number };
+  private labelCatalogInFlight?: Promise<Map<string, string>>;
+  constructor(
+    private readonly config: MailConfig,
+    private readonly signal?: AbortSignal,
+    private readonly settings: () => RuntimeSettings = () => effectiveSettings({ ...defaultSettings, ...config.settings }),
+    private readonly hooks?: GogClientHooks,
+  ) {
+    const savedReset = Number(this.hooks?.getMeta?.("gmail_quota_reset_at") ?? 0);
+    const savedAttempts = Number(this.hooks?.getMeta?.("gmail_quota_attempts") ?? 0);
+    if (Number.isFinite(savedReset) && savedReset > Date.now()) {
+      this.quotaResetAt = savedReset;
+      this.quotaAttempts = Number.isFinite(savedAttempts) && savedAttempts > 0 ? savedAttempts : 1;
+    }
+  }
+
+  quotaResetAtMs(): number {
+    return this.quotaResetAt > Date.now() ? this.quotaResetAt : 0;
+  }
+
+  private isReadCommand(args: readonly string[]): boolean {
+    return args[0] === "api" || (args[0] === "gmail" && ["search", "get", "list"].includes(args[2]));
+  }
+
+  private async withReadSlot<T>(work: () => Promise<T>): Promise<T> {
+    const limit = this.settings().gogReadConcurrency;
+    if (limit <= 0) return work();
+    while (this.activeReads >= limit) {
+      this.signal?.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const index = this.readWaiters.indexOf(wake);
+          if (index >= 0) this.readWaiters.splice(index, 1);
+          reject(this.signal!.reason);
+        };
+        const wake = () => {
+          this.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        this.signal?.addEventListener("abort", onAbort, { once: true });
+        this.readWaiters.push(wake);
+      });
+    }
+    this.signal?.throwIfAborted();
+    this.activeReads++;
+    try { return await work(); }
+    finally {
+      this.activeReads--;
+      this.readWaiters.shift()?.();
+    }
+  }
+
+  private recordQuotaBackoff(): number {
+    const settings = this.settings();
+    const baseSec = settings.rateLimitBackoffSeconds;
+    if (baseSec <= 0) return 0;
+    this.quotaAttempts++;
+    const maxSec = settings.rateLimitMaxBackoffSeconds;
+    const rawSec = maxSec > 0
+      ? Math.min(Math.max(baseSec, maxSec), baseSec * Math.pow(2, this.quotaAttempts - 1))
+      : baseSec;
+    const jitteredSec = Math.max(0.001, rawSec * (0.9 + Math.random() * 0.2));
+    const resetAt = Date.now() + Math.ceil(jitteredSec * 1000);
+    if (resetAt > this.quotaResetAt) {
+      this.quotaResetAt = resetAt;
+      this.hooks?.setMeta?.("gmail_quota_reset_at", resetAt);
+      this.hooks?.setMeta?.("gmail_quota_attempts", this.quotaAttempts);
+      this.hooks?.onQuotaReset?.(resetAt);
+    }
+    return Math.ceil(jitteredSec);
+  }
+
+  private clearQuotaBackoff(): void {
+    if (this.quotaAttempts === 0 && this.quotaResetAt === 0) return;
+    this.quotaAttempts = 0;
+    this.quotaResetAt = 0;
+    this.hooks?.setMeta?.("gmail_quota_reset_at", 0);
+    this.hooks?.setMeta?.("gmail_quota_attempts", 0);
+  }
+
+  private shouldFallbackFromRawList(error: unknown): boolean {
+    if (this.signal?.aborted) return false;
+    if (!(error instanceof GogExecError)) return false;
+    if (["4", "7", "8", "ETIMEDOUT", "ABORT_ERR"].includes(error.exitCode)) return false;
+    if (error.exitCode === "2") return true;
+    if (this.rawListSupported === true) return false;
+    return /unknown command|unexpected argument|unrecognized|unsupported|not found|invalid_scope|insufficient|scope/i.test(error.stderr);
+  }
 
   private async gog(args: string[]): Promise<unknown> {
-    // Pause mailbox reads for Gmail's per-user quota window. Never replay a send or mutation.
-    const wait = this.quotaResetAt - Date.now();
-    if (wait > 0 && ["search", "get", "list"].includes(args[2]))
-      await delay(wait, undefined, { signal: this.signal });
-    const settings = this.settings();
-    const command = ["--account", this.config.account, "--no-input", "--json", ...args];
-    let stdout: string;
-    try {
-      ({ stdout } = await run(this.config.gogPath, command, { timeout: Math.ceil(settings.gogTimeoutSeconds * 1000), maxBuffer: settings.gogMaxOutputBytes, encoding: "utf8", signal: this.signal }));
-    } catch (error) {
-      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";
-      if (code === "7") {
-        this.quotaResetAt = Date.now() + 60_000;
-        throw new Error("Gmail rate limited (7); pausing reads for one minute");
+    const isRead = this.isReadCommand(args);
+    const execute = async (): Promise<unknown> => {
+      // Pause mailbox reads for Gmail's per-user quota window. Never replay a send or mutation.
+      const wait = this.quotaResetAt - Date.now();
+      if (wait > 0 && isRead)
+        await delay(wait, undefined, { signal: this.signal });
+      const settings = this.settings();
+      const command = ["--account", this.config.account, "--no-input", "--json", ...args];
+      let stdout: string;
+      try {
+        ({ stdout } = await run(this.config.gogPath, command, { timeout: Math.ceil(settings.gogTimeoutSeconds * 1000), maxBuffer: settings.gogMaxOutputBytes, encoding: "utf8", signal: this.signal }));
+      } catch (error) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";
+        const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
+        if (code === "7" || code === "8") {
+          const pausedSeconds = this.recordQuotaBackoff();
+          const label = code === "7" ? "Gmail rate limited (7)" : "Gmail retryable error (8)";
+          throw new GogExecError(pausedSeconds > 0 ? `${label}; pausing reads for ${pausedSeconds}s` : label, code, stderr);
+        }
+        throw new GogExecError(`gog command failed (${code}); check CLI authentication and availability`, code, stderr);
       }
-      throw new Error(`gog command failed (${code}); check CLI authentication and availability`);
-    }
-    try { return JSON.parse(stdout) as unknown; }
-    catch { throw new Error("gog returned invalid JSON"); }
+      if (isRead) this.clearQuotaBackoff();
+      try { return JSON.parse(stdout) as unknown; }
+      catch { throw new Error("gog returned invalid JSON"); }
+    };
+    return isRead ? this.withReadSlot(execute) : execute();
   }
 
   async searchPage(afterSeconds: number, page?: string, scope: "approved" | "inbox" | "all" = this.config.triage?.wakeOnExternalReplies ? "inbox" : "approved", beforeSeconds?: number, nativeQuery?: string): Promise<{ messages: SearchMessage[]; nextPageToken?: string }> {
@@ -471,10 +581,41 @@ export class GogMailClient {
     if (nativeQuery === undefined && scope === "approved" && !senders.length) return { messages: [] };
     const selection = nativeQuery === undefined ? scope === "all" ? "" : scope === "inbox" ? "in:inbox" : `{${senders.join(" ")}}`
       : nativeQuery.trim() ? `(${nativeQuery.trim()})` : "";
-    const query = `${afterSeconds ? `after:${afterSeconds}` : ""} ${beforeSeconds === undefined ? "" : `before:${beforeSeconds}`} ${selection} -in:spam -in:trash -in:sent -in:drafts`;
-    const data = record(await this.gog(["gmail", "messages", "search", query, "--max", "100", ...(page ? ["--page", page] : [])]));
-    if (!Array.isArray(data.messages)) throw new Error("unexpected Gmail search response");
-    const messages = data.messages.map((item) => {
+    const query = [
+      afterSeconds ? `after:${afterSeconds}` : "",
+      beforeSeconds === undefined ? "" : `before:${beforeSeconds}`,
+      selection,
+      "-in:spam -in:trash -in:sent -in:drafts",
+    ].filter(Boolean).join(" ");
+    let data: Record<string, unknown>;
+    let usedRawList = false;
+    if (this.rawListSupported !== false) {
+      const params: Record<string, unknown> = {
+        userId: "me",
+        q: query,
+        maxResults: 500,
+        fields: "messages(id,threadId),nextPageToken",
+        ...(page ? { pageToken: page } : {}),
+      };
+      try {
+        data = record(await this.gog([
+          "api", "call", "gmail", "v1", "users.messages.list",
+          "--scope", GMAIL_READONLY_SCOPE,
+          "--params", JSON.stringify(params),
+        ]));
+        this.rawListSupported = true;
+        usedRawList = true;
+      } catch (error) {
+        if (!this.shouldFallbackFromRawList(error)) throw error;
+        this.rawListSupported = false;
+        data = record(await this.gog(["gmail", "messages", "search", query, "--max", "100", ...(page ? ["--page", page] : [])]));
+      }
+    } else {
+      data = record(await this.gog(["gmail", "messages", "search", query, "--max", "100", ...(page ? ["--page", page] : [])]));
+    }
+    const rawMessages = usedRawList && data.messages === undefined ? [] : data.messages;
+    if (!Array.isArray(rawMessages)) throw new Error("unexpected Gmail search response");
+    const messages = rawMessages.map((item) => {
       const row = record(item);
       if (typeof row.id !== "string" || typeof row.threadId !== "string" || !isGmailId(row.id) || !isGmailId(row.threadId)) {
         throw new Error("invalid Gmail search identifiers");
@@ -527,17 +668,33 @@ export class GogMailClient {
     return { id, messages, labelNames };
   }
 
+  private invalidateLabelCache(): void {
+    this.labelCatalogCache = undefined;
+  }
+
   private listLabels(): Promise<Map<string, string>> {
-    // Share concurrent reads, but refresh on the next fetch so renames are visible.
-    return this.labelCatalog ??= this.gog(["gmail", "labels", "list"]).then(value => {
+    const ttlMs = this.settings().labelCacheTtlSeconds * 1000;
+    if (ttlMs > 0 && this.labelCatalogCache && this.labelCatalogCache.expiresAt > Date.now()) {
+      return Promise.resolve(this.labelCatalogCache.map);
+    }
+    if (this.labelCatalogInFlight) return this.labelCatalogInFlight;
+    const pending = this.gog(["gmail", "labels", "list"]).then(value => {
       const data = record(value);
       if (!Array.isArray(data.labels)) throw new Error("invalid Gmail labels response");
-      return new Map(data.labels.map(item => {
+      const map = new Map(data.labels.map(item => {
         const label = record(item);
         if (typeof label.id !== "string" || !label.id || typeof label.name !== "string") throw new Error("invalid Gmail label");
-        return [label.id, label.name];
+        return [label.id, label.name] as const;
       }));
-    }).finally(() => { this.labelCatalog = undefined; });
+      const freshTtlMs = this.settings().labelCacheTtlSeconds * 1000;
+      if (freshTtlMs > 0) this.labelCatalogCache = { map, expiresAt: Date.now() + freshTtlMs };
+      else this.labelCatalogCache = undefined;
+      return map;
+    }).finally(() => {
+      if (this.labelCatalogInFlight === pending) this.labelCatalogInFlight = undefined;
+    });
+    this.labelCatalogInFlight = pending;
+    return pending;
   }
 
   labelId(name: string): Promise<string> {
@@ -553,7 +710,13 @@ export class GogMailClient {
   private async findLabel(name: string): Promise<string> {
     const match = [...await this.listLabels()].find(([, labelName]) => labelName === name);
     const found = match && { id: match[0] };
-    const label = found ?? record(record(await this.gog(["gmail", "labels", "create", name])).label);
+    let label: Record<string, unknown>;
+    if (found) {
+      label = found;
+    } else {
+      label = record(record(await this.gog(["gmail", "labels", "create", name])).label);
+      this.invalidateLabelCache();
+    }
     if (typeof label.id !== "string" || !label.id) throw new Error("invalid Gmail label ID");
     if (["INBOX", "SPAM", "TRASH", "SENT", "DRAFT"].includes(label.id))
       throw new Error(`Gmail mailbox-state label ${name} cannot be used as a category`);
@@ -562,9 +725,15 @@ export class GogMailClient {
 
   async modify(ids: string[], add: string[], remove: string[]): Promise<unknown> {
     if (!ids.length || ids.some(id => !isGmailId(id))) throw new Error("invalid mutation targets");
-    const result = record(await this.gog(["gmail", "batch", "modify", ...ids, ...(add.length ? ["--add", add.join(",")] : []), ...(remove.length ? ["--remove", remove.join(",")] : [])]));
-    if (!Array.isArray(result.modified) || result.modified.length !== ids.length || !ids.every(id => (result.modified as unknown[]).includes(id))) throw new Error("mailbox mutation acknowledgment uncertain");
-    return { modified: ids, addedLabels: add, removedLabels: remove };
+    try {
+      const result = record(await this.gog(["gmail", "batch", "modify", ...ids, ...(add.length ? ["--add", add.join(",")] : []), ...(remove.length ? ["--remove", remove.join(",")] : [])]));
+      if (!Array.isArray(result.modified) || result.modified.length !== ids.length || !ids.every(id => (result.modified as unknown[]).includes(id))) throw new Error("mailbox mutation acknowledgment uncertain");
+      return { modified: ids, addedLabels: add, removedLabels: remove };
+    } catch (error) {
+      // A recreated Gmail label changes its ID; force a fresh catalog lookup on retry.
+      this.invalidateLabelCache();
+      throw error;
+    }
   }
 
   async send(request: SendRequest): Promise<unknown> {

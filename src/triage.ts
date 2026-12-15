@@ -29,7 +29,7 @@ export function createTriage(options: {
   policies: PolicyStore;
   mutate: <T>(work: () => Promise<T>) => Promise<T>;
   selected?: (id: string, options?: { fresh?: boolean; thread?: GmailThread }) => Promise<boolean>;
-  matchesRule?: (id: string, label: RuntimeLabel) => Promise<boolean>;
+  matchesRule?: (id: string, label: RuntimeLabel, thread?: GmailThread) => Promise<boolean>;
   decisions?: DecisionRuntimeV1; decisionModel?: () => string | undefined;
 }) {
   const { config, state, mail, signal, policies } = options;
@@ -117,7 +117,7 @@ export function createTriage(options: {
         const senderMatch = !match.senders?.length && !match.domains?.length ||
           match.senders?.includes(fact.sender) || match.domains?.includes(fact.sender.split("@")[1]);
         if (targetIds.has(fact.id) && fact.authenticated && !fact.fromSelf && senderMatch &&
-          (!options.matchesRule || await options.matchesRule(fact.id, label))) {
+          (!options.matchesRule || await options.matchesRule(fact.id, label, thread))) {
           matching.push(label);
           break;
         }

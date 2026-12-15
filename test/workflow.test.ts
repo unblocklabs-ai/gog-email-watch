@@ -253,8 +253,8 @@ test('wakeFrom bypasses unavailable Jev, coalesces threads and retains dedup acr
 
 test('a rate-limited rule lookup leaves a wake queued until the next poll', async () => withHarness(async h => {
   h.setFixture(fixture([message('aa01', 'New notification', { sender: 'notify@outside.test' })]));
-  const config = triageConfig(h.config, { policy: { ...defaultPolicy, labels: [
-    { name: 'Notification', description: 'Sender notification', action: 'wake', match: { domains: ['outside.test'] } },
+  const config = triageConfig({ ...h.config, settings: { ruleCacheTtlSeconds: 0 } }, { policy: { ...defaultPolicy, labels: [
+    { name: 'Notification', description: 'Query notification', action: 'wake', match: { query: 'in:inbox' } },
   ] } });
   const mail = new GogMailClient(config), search = mail.searchPage.bind(mail);
   let limited = false, runs = 0;
@@ -596,7 +596,7 @@ test('live settings reschedule polling, tune discovery and survive restarts with
   h.setFixture(fixture([]));
   const subagent: MailSubagent = { run: async () => { throw new Error('empty inbox'); }, waitForRun: async () => ({ status: 'ok' }) };
   let workflow = createMailWorkflow({ config: h.config, stateDir: h.stateDir, subagent });
-  const searches = () => h.calls().filter(args => args.includes('search'));
+  const searches = () => h.calls().filter(args => args.includes('users.messages.list') || args.includes('search'));
   try {
     await workflow.start();
     assert.ok(searches().at(-1)!.some(arg => arg.includes(`after:${workflow.status().activeSince - 1} `)), 'responder discovery never precedes activation');

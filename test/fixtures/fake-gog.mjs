@@ -6,10 +6,12 @@ import { DatabaseSync } from 'node:sqlite';
 const args = process.argv.slice(2);
 appendFileSync(process.env.GOG_TEST_CALLS, `${JSON.stringify(args)}\n`);
 
-const command = args.slice(args.indexOf('gmail'));
+const apiIndex = args.indexOf('api');
+const isRawList = apiIndex >= 0 && args[apiIndex + 1] === 'call' && args[apiIndex + 2] === 'gmail' && args[apiIndex + 4] === 'users.messages.list';
+const command = isRawList ? ['api', ...args.slice(apiIndex + 1)] : args.slice(args.indexOf('gmail'));
 // Serialize fixture writes, like Gmail's atomic label updates. Reads see an
 // atomic rename, never another child process's partially-written JSON.
-const mutates = command[2] === 'create' || command[2] === 'modify';
+const mutates = !isRawList && (command[2] === 'create' || command[2] === 'modify');
 const lock = `${process.env.GOG_TEST_FIXTURE}.lock`;
 if (mutates) {
   while (true) {
@@ -34,10 +36,20 @@ if (fixture.probeWritableDb) {
   }
 }
 let result;
-if (command[1] === 'messages' && command[2] === 'search') {
-  result = command.includes('--page') ? fixture.pages?.[command[command.indexOf('--page') + 1]] : fixture.search;
-  const after = /(?:^|\s)after:(\d+)(?:\s|$)/.exec(command[3]);
-  const before = /(?:^|\s)before:(\d+)(?:\s|$)/.exec(command[3]);
+if (isRawList || (command[1] === 'messages' && command[2] === 'search')) {
+  let queryText = '';
+  let pageToken;
+  if (isRawList) {
+    const params = JSON.parse(command[command.indexOf('--params') + 1]);
+    queryText = String(params.q ?? '');
+    pageToken = params.pageToken;
+  } else {
+    queryText = command[3];
+    pageToken = command.includes('--page') ? command[command.indexOf('--page') + 1] : undefined;
+  }
+  result = pageToken ? fixture.pages?.[pageToken] : fixture.search;
+  const after = /(?:^|\s)after:(\d+)(?:\s|$)/.exec(queryText);
+  const before = /(?:^|\s)before:(\d+)(?:\s|$)/.exec(queryText);
   if (result && (after || before)) {
     result = { ...result, messages: result.messages.filter(({ id, threadId }) => {
       const target = fixture.threads?.[threadId]?.thread.messages.find(message => message.id === id);
@@ -47,9 +59,14 @@ if (command[1] === 'messages' && command[2] === 'search') {
       return (!after || received > Number(after[1])) && (!before || received < Number(before[1]));
     }) };
   }
-  if (result && command[3].split(/\s+/).includes('in:inbox')) {
+  if (result && queryText.split(/\s+/).includes('in:inbox')) {
     result = { ...result, messages: result.messages.filter(({ id, threadId }) =>
       fixture.threads?.[threadId]?.thread.messages.some(message => message.id === id && message.labelIds.includes('INBOX'))) };
+  }
+  // Match Gmail users.messages.list omission of empty `messages` field when using raw API.
+  if (isRawList && result && Array.isArray(result.messages) && result.messages.length === 0) {
+    const { messages: _empty, ...rest } = result;
+    result = rest;
   }
 } else if (command[1] === 'thread' && command[2] === 'get') {
   if (fixture.threadFailOnce?.includes(command[3])) {

@@ -27,6 +27,12 @@ export const SettingsSchema = Type.Partial(Type.Object({
   gogTimeoutSeconds: Type.Number({ exclusiveMinimum: 0, default: 90 }),
   agentWaitTimeoutSeconds: Type.Number({ exclusiveMinimum: 0, default: 660, description: "Maximum observation-call duration, sliced for shutdown responsiveness. Nonterminal timeouts renew observation; never a job runtime limit." }),
   gogMaxOutputBytes: Type.Integer({ minimum: 1, default: 10 * 1024 * 1024 }),
+  gogReadConcurrency: Type.Integer({ minimum: 0, default: 4, description: "Maximum concurrent Gmail read subprocesses (0 disables the cap). Separate from classification concurrency to stay within Gmail's per-user quota." }),
+  labelCacheTtlSeconds: Type.Number({ minimum: 0, default: 300, description: "Seconds to cache the Gmail labels catalog in memory (0 disables caching). Invalidated on label creation or modify failures." }),
+  ruleCacheTtlSeconds: Type.Union([Type.Number({ minimum: 0 }), Type.Null()], { default: null, description: "Seconds to reuse discovered label-rule memberships before re-querying Gmail; null inherits pollIntervalSeconds, 0 disables reuse." }),
+  rateLimitBackoffSeconds: Type.Number({ minimum: 0, default: 60, description: "Initial backoff in seconds after Gmail rate-limit (exit 7) or retryable (exit 8) errors (0 disables pausing)." }),
+  rateLimitMaxBackoffSeconds: Type.Number({ minimum: 0, default: 300, description: "Upper bound in seconds for exponential Gmail rate-limit backoff (0 disables exponential growth beyond rateLimitBackoffSeconds)." }),
+  jobRetryBackoffSeconds: Type.Union([Type.Number({ minimum: 0 }), Type.Null()], { default: null, description: "Delay in seconds before retrying a queued wake job whose pre-dispatch lookup failed; null inherits retryDelaySeconds, 0 retries without head-of-line delay." }),
   discoveryOverlapSeconds: Type.Number({ minimum: 0, default: 600 }),
   reconcileIntervalSeconds: Type.Number({ exclusiveMinimum: 0, default: 3600 }),
   reconcileLookbackSeconds: Type.Union([Type.Number({ minimum: 0 }), Type.Null()], { default: null, description: "Reconciliation lookback; null covers the rolling age window in triage (all Inbox mail if maxAgeDays is null), or seven days in responder mode. Explicit numbers override it." }),
@@ -48,7 +54,9 @@ export const defaultSettings: StoredSettings = {
   agentConcurrency: 1,
   wakePrompt: "", responderPrompt: "", pollIntervalSeconds: 120, concurrency: 50, labelConcurrency: null,
   retryDelaySeconds: null, decisionTimeoutSeconds: 30, gogTimeoutSeconds: 90, agentWaitTimeoutSeconds: 660,
-  gogMaxOutputBytes: 10 * 1024 * 1024, discoveryOverlapSeconds: 600, reconcileIntervalSeconds: 3600,
+  gogMaxOutputBytes: 10 * 1024 * 1024, gogReadConcurrency: 4, labelCacheTtlSeconds: 300, ruleCacheTtlSeconds: null,
+  rateLimitBackoffSeconds: 60, rateLimitMaxBackoffSeconds: 300, jobRetryBackoffSeconds: null,
+  discoveryOverlapSeconds: 600, reconcileIntervalSeconds: 3600,
   reconcileLookbackSeconds: null, maxAgeDays: 30, maxInputTokens: 32_000, maxRequestTokens: 64_000,
 };
 export function parseSettings(value: unknown): SettingsPatch {
@@ -63,8 +71,14 @@ function mergeSettings(base: StoredSettings, patch: SettingsPatch): StoredSettin
   return { ...base, ...settings };
 }
 export function effectiveSettings(settings: StoredSettings) {
-  return { ...settings, labelConcurrency: settings.labelConcurrency ?? settings.concurrency,
-    retryDelaySeconds: settings.retryDelaySeconds ?? settings.pollIntervalSeconds };
+  const retryDelaySeconds = settings.retryDelaySeconds ?? settings.pollIntervalSeconds;
+  return {
+    ...settings,
+    labelConcurrency: settings.labelConcurrency ?? settings.concurrency,
+    retryDelaySeconds,
+    ruleCacheTtlSeconds: settings.ruleCacheTtlSeconds ?? settings.pollIntervalSeconds,
+    jobRetryBackoffSeconds: settings.jobRetryBackoffSeconds ?? retryDelaySeconds,
+  };
 }
 export type RuntimeSettings = ReturnType<typeof effectiveSettings>;
 export const PolicySchema = Type.Object({
@@ -286,7 +300,16 @@ export function createPolicyStore(config: MailConfig, state: MailState) {
   const threadMigration = config.triage && state.meta("triage_unit") !== "rolling-thread";
   const classificationMigration = config.triage && state.meta("triage_classification") !== "label-first-v1";
   // Recognize the old file fingerprint without resetting persisted live overrides.
-  const { applyLabels: _applyLabels, ...v040Settings } = configuredSettings;
+  const {
+    applyLabels: _applyLabels,
+    gogReadConcurrency: _gogReadConcurrency,
+    labelCacheTtlSeconds: _labelCacheTtlSeconds,
+    ruleCacheTtlSeconds: _ruleCacheTtlSeconds,
+    rateLimitBackoffSeconds: _rateLimitBackoffSeconds,
+    rateLimitMaxBackoffSeconds: _rateLimitMaxBackoffSeconds,
+    jobRetryBackoffSeconds: _jobRetryBackoffSeconds,
+    ...v040Settings
+  } = configuredSettings;
   const { replyAllowed: _reply, agentConcurrency: _agents, wakeFrom: _wakeFrom,
     wakeScope: _wakeScope, wakeQuery: _wakeQuery, triageQuery: _triageQuery,
     triageReplyAllowed: _triageReply, replyRecipients: _recipients, completionLabels: _completion, ...v036Settings } = {
@@ -296,7 +319,9 @@ export function createPolicyStore(config: MailConfig, state: MailState) {
   const legacySettingsHash = hash({ ...previousSettings, evidence: { maxBytes: 16_000, context: "thread", ...config.settings?.evidence } });
   const newOverrides = ["maxAgeDays", "maxInputTokens", "maxRequestTokens"].some(key => key in (config.settings ?? {}));
   const oldFingerprint = state.meta("runtime_config_settings");
-  const unchangedLegacySettings = !("applyLabels" in (config.settings ?? {})) && (
+  const v060Overrides = ["applyLabels", "gogReadConcurrency", "labelCacheTtlSeconds", "ruleCacheTtlSeconds",
+    "rateLimitBackoffSeconds", "rateLimitMaxBackoffSeconds", "jobRetryBackoffSeconds"].some(key => key in (config.settings ?? {}));
+  const unchangedLegacySettings = !v060Overrides && (
     oldFingerprint === hash(v040Settings) || (
       !["replyAllowed", "agentConcurrency", "wakeFrom", "wakeScope", "wakeQuery", "triageQuery",
         "triageReplyAllowed", "replyRecipients", "completionLabels"].some(key => key in (config.settings ?? {})) &&

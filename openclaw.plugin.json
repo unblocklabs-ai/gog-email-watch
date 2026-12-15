@@ -1,7 +1,7 @@
 {
   "id": "gog-email-watch",
   "name": "Gog Email Watch",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Label-first Gmail triage, configurable mailbox routing and optional approved-sender responses.",
   "activation": {
     "onStartup": true
@@ -456,6 +456,56 @@
                 "minimum": 1,
                 "default": 10485760,
                 "type": "integer"
+              },
+              "gogReadConcurrency": {
+                "minimum": 0,
+                "default": 4,
+                "description": "Maximum concurrent Gmail read subprocesses (0 disables the cap). Separate from classification concurrency to stay within Gmail's per-user quota.",
+                "type": "integer"
+              },
+              "labelCacheTtlSeconds": {
+                "minimum": 0,
+                "default": 300,
+                "description": "Seconds to cache the Gmail labels catalog in memory (0 disables caching). Invalidated on label creation or modify failures.",
+                "type": "number"
+              },
+              "ruleCacheTtlSeconds": {
+                "default": null,
+                "description": "Seconds to reuse discovered label-rule memberships before re-querying Gmail; null inherits pollIntervalSeconds, 0 disables reuse.",
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "rateLimitBackoffSeconds": {
+                "minimum": 0,
+                "default": 60,
+                "description": "Initial backoff in seconds after Gmail rate-limit (exit 7) or retryable (exit 8) errors (0 disables pausing).",
+                "type": "number"
+              },
+              "rateLimitMaxBackoffSeconds": {
+                "minimum": 0,
+                "default": 300,
+                "description": "Upper bound in seconds for exponential Gmail rate-limit backoff (0 disables exponential growth beyond rateLimitBackoffSeconds).",
+                "type": "number"
+              },
+              "jobRetryBackoffSeconds": {
+                "default": null,
+                "description": "Delay in seconds before retrying a queued wake job whose pre-dispatch lookup failed; null inherits retryDelaySeconds, 0 retries without head-of-line delay.",
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "discoveryOverlapSeconds": {
                 "minimum": 0,
@@ -964,6 +1014,56 @@
                       "minimum": 1,
                       "default": 10485760,
                       "type": "integer"
+                    },
+                    "gogReadConcurrency": {
+                      "minimum": 0,
+                      "default": 4,
+                      "description": "Maximum concurrent Gmail read subprocesses (0 disables the cap). Separate from classification concurrency to stay within Gmail's per-user quota.",
+                      "type": "integer"
+                    },
+                    "labelCacheTtlSeconds": {
+                      "minimum": 0,
+                      "default": 300,
+                      "description": "Seconds to cache the Gmail labels catalog in memory (0 disables caching). Invalidated on label creation or modify failures.",
+                      "type": "number"
+                    },
+                    "ruleCacheTtlSeconds": {
+                      "default": null,
+                      "description": "Seconds to reuse discovered label-rule memberships before re-querying Gmail; null inherits pollIntervalSeconds, 0 disables reuse.",
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "rateLimitBackoffSeconds": {
+                      "minimum": 0,
+                      "default": 60,
+                      "description": "Initial backoff in seconds after Gmail rate-limit (exit 7) or retryable (exit 8) errors (0 disables pausing).",
+                      "type": "number"
+                    },
+                    "rateLimitMaxBackoffSeconds": {
+                      "minimum": 0,
+                      "default": 300,
+                      "description": "Upper bound in seconds for exponential Gmail rate-limit backoff (0 disables exponential growth beyond rateLimitBackoffSeconds).",
+                      "type": "number"
+                    },
+                    "jobRetryBackoffSeconds": {
+                      "default": null,
+                      "description": "Delay in seconds before retrying a queued wake job whose pre-dispatch lookup failed; null inherits retryDelaySeconds, 0 retries without head-of-line delay.",
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "discoveryOverlapSeconds": {
                       "minimum": 0,
