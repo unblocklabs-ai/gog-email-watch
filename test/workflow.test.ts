@@ -251,6 +251,40 @@ test('wakeFrom bypasses unavailable Jev, coalesces threads and retains dedup acr
   } finally { await workflow.stop(); }
 }));
 
+test('a rate-limited rule lookup leaves a wake queued until the next poll', async () => withHarness(async h => {
+  h.setFixture(fixture([message('aa01', 'New notification', { sender: 'notify@outside.test' })]));
+  const config = triageConfig(h.config, { policy: { ...defaultPolicy, labels: [
+    { name: 'Notification', description: 'Sender notification', action: 'wake', match: { domains: ['outside.test'] } },
+  ] } });
+  const mail = new GogMailClient(config), search = mail.searchPage.bind(mail);
+  let limited = false, runs = 0;
+  const workflow = createMailWorkflow({ config, mail, stateDir: h.stateDir, ...assessments(() => ({})), subagent: {
+    async run({ message, sessionKey }) {
+      runs++;
+      const jobId = jobIdFromPrompt(message);
+      workflow.complete({ jobId, sessionKey, reason: 'Handled' });
+      return { runId: jobId };
+    },
+    waitForRun: async () => ({ status: 'ok' }),
+  } });
+  mail.searchPage = async (...args) => {
+    if (!limited && workflow.status().jobs.queued) {
+      limited = true;
+      throw new Error('gog command failed (7)');
+    }
+    return search(...args);
+  };
+  try {
+    await workflow.start();
+    await waitFor(() => limited && !workflow.status().working);
+    assert.equal(runs, 0);
+    assert.equal(workflow.status().jobs.queued, 1);
+    await workflow.poll();
+    await waitFor(() => workflow.status().jobs.completed === 1);
+    assert.equal(runs, 1);
+  } finally { await workflow.stop(); }
+}));
+
 test('ordinary domain and sender label rules wake before unrelated Jev, share label effects and serialize without replay', async t => {
   for (const match of [{ domains: ['outside.test'] }, { senders: ['notify@outside.test'] }]) {
   await t.test('domains' in match ? 'exact domain' : 'exact sender', async () => withHarness(async h => {

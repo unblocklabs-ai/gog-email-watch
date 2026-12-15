@@ -641,7 +641,9 @@ Use gog_email_context for the authorized job snapshot. If work is finished witho
       workers.set(key, worker);
       void processJob(first, wakeJob, worker).catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`)).finally(() => {
         workers.delete(key);
-        if (!stopped) void processNext().catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`));
+        // A failed pre-dispatch lookup leaves the job queued. Retry on the next poll.
+        if (!stopped && !(wakeJob && state.job(wakeJob.id)?.status === "queued"))
+          void processNext().catch(error => logger?.error(`gog-email-watch: worker failed: ${safeError(error)}`));
         if (!stopped) void processCompletions().catch(error => logger?.error(`gog-email-watch: completion labels failed: ${safeError(error)}`));
         finishStopIfIdle();
       });

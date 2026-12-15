@@ -1,7 +1,7 @@
 {
   "id": "gog-email-watch",
   "name": "Gog Email Watch",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "sdkApiVersion": 1,
   "minSdkMinor": 0,
   "entry": "./dist/ooda.js"

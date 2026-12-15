@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import emailAddresses from "email-addresses";
 import { Type } from "@sinclair/typebox";
@@ -431,12 +432,17 @@ function plainTextToHtml(text: string): string {
 }
 
 export class GogMailClient {
+  private quotaResetAt = 0;
   private readonly labelLookups = new Map<string, Promise<string>>();
   private labelCatalog?: Promise<Map<string, string>>;
   constructor(private readonly config: MailConfig, private readonly signal?: AbortSignal,
     private readonly settings: () => RuntimeSettings = () => effectiveSettings({ ...defaultSettings, ...config.settings })) {}
 
   private async gog(args: string[]): Promise<unknown> {
+    // Pause mailbox reads for Gmail's per-user quota window. Never replay a send or mutation.
+    const wait = this.quotaResetAt - Date.now();
+    if (wait > 0 && ["search", "get", "list"].includes(args[2]))
+      await delay(wait, undefined, { signal: this.signal });
     const settings = this.settings();
     const command = ["--account", this.config.account, "--no-input", "--json", ...args];
     let stdout: string;
@@ -444,6 +450,10 @@ export class GogMailClient {
       ({ stdout } = await run(this.config.gogPath, command, { timeout: Math.ceil(settings.gogTimeoutSeconds * 1000), maxBuffer: settings.gogMaxOutputBytes, encoding: "utf8", signal: this.signal }));
     } catch (error) {
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";
+      if (code === "7") {
+        this.quotaResetAt = Date.now() + 60_000;
+        throw new Error("Gmail rate limited (7); pausing reads for one minute");
+      }
       throw new Error(`gog command failed (${code}); check CLI authentication and availability`);
     }
     try { return JSON.parse(stdout) as unknown; }
