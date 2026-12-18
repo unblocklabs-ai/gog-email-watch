@@ -210,8 +210,14 @@ function senderSignals(message: GmailMessage) {
   // Only the first Authentication-Results header belongs to the receiving MTA.
   const auth = first(h, "authentication-results").toLowerCase();
   const escaped = domain.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = auth.split(";").slice(1).map(part => part.replace(/\([^()]*\)/g, " ").replace(/\s+/g, " ").trim());
+  const dmarcPass = !!domain && parts.some(p => new RegExp(`^dmarc=pass\\b.*\\bheader\\.from=${escaped}(?=\\s|$)`).test(p));
+  const dmarcFail = parts.some(p => /^dmarc=fail\b/.test(p));
+  const spfPass = !!domain && parts.some(p => new RegExp(`^spf=pass\\b.*\\bsmtp\\.mailfrom=(?:[^\\s@]+@)?${escaped}(?=\\s|$)`).test(p));
+  const dkimPass = !!domain && parts.some(p => new RegExp(`^dkim=pass\\b.*\\b(?:header\\.d=${escaped}|header\\.i=[^\\s@]*@${escaped})(?=\\s|$)`).test(p));
+  // Accept dmarc=pass, or aligned SPF/DKIM pass when DMARC is absent (e.g. domains without a _dmarc record), never dmarc=fail.
   const authentication = !/^\s*mx\.google\.com\s*;/.test(auth) ? "missing-google-authentication"
-    : !domain || !new RegExp(`\\bdmarc=pass\\b[^;]*\\bheader\\.from=${escaped}(?=[\\s;]|$)`).test(auth) ? "sender-authentication-not-passed" : undefined;
+    : !(dmarcPass || (!dmarcFail && (spfPass || dkimPass))) ? "sender-authentication-not-passed" : undefined;
   const automation = !["", "no"].includes(first(h, "auto-submitted").toLowerCase()) ? "automatic-reply"
     : ["bulk", "list", "junk"].includes(first(h, "precedence").toLowerCase()) || h.has("list-id") ? "mailing-list"
     : automatedLocals.has(sender.split("@")[0]) ? "automated-sender" : undefined;

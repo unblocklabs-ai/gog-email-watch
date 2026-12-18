@@ -1634,11 +1634,16 @@ test('only authorized human mail dispatches; unreadable threads retry after rest
     message('aa0b', 'Automatic reply', { headers: { 'Auto-Submitted': 'auto-replied' } }),
     message('aa0c', 'Mailing list', { headers: { 'List-ID': 'list' } }),
     message('aa0d', 'Sent mail'),
+    message('aa0e', 'Unaligned SPF without DMARC', { headers: { 'Authentication-Results': 'mx.google.com; spf=pass smtp.mailfrom=user@evil.com' } }),
+    message('aa0f', 'SPF softfail without DMARC', { headers: { 'Authentication-Results': 'mx.google.com; spf=softfail smtp.mailfrom=alice@example.com' } }),
+    message('aa10', 'DMARC fail overrides aligned SPF', { headers: { 'Authentication-Results': 'mx.google.com; spf=pass smtp.mailfrom=alice@example.com; dmarc=fail header.from=example.com' } }),
   ];
   rejected[8].payload.headers!.push({ name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' });
   rejected[12].labelIds = ['SENT'];
   const healthy = message('ab01', 'Healthy mail'), unreadable = message('ab02', 'Temporarily unreadable');
-  for (const m of [...rejected, healthy, unreadable]) m.threadId = `bb${m.id}`;
+  const spfAligned = message('ab03', 'Aligned SPF without DMARC', { headers: { 'Authentication-Results': 'mx.google.com; dkim=pass header.i=@example-com.20260707.gappssmtp.com; spf=pass (google.com: domain of alice@example.com) smtp.mailfrom=alice@example.com' } });
+  const dkimAligned = message('ab04', 'Aligned DKIM without DMARC', { headers: { 'Authentication-Results': 'mx.google.com; dkim=pass header.i=@example.com header.s=s1' } });
+  for (const m of [...rejected, healthy, unreadable, spfAligned, dkimAligned]) m.threadId = `bb${m.id}`;
   const deliveries: string[] = [];
   const config = { ...h.config, settings: { retryDelaySeconds: 0 } };
   let workflow: ReturnType<typeof createMailWorkflow>;
@@ -1653,13 +1658,13 @@ test('only authorized human mail dispatches; unreadable threads retry after rest
   workflow = createMailWorkflow({ config, stateDir: h.stateDir, subagent });
   try {
     await workflow.start();
-    const f = separateThreads([...rejected, healthy, unreadable]);
+    const f = separateThreads([...rejected, healthy, unreadable, spfAligned, dkimAligned]);
     const missing = f.threads[unreadable.threadId];
     delete f.threads[unreadable.threadId];
     h.setFixture(f);
     await workflow.poll(); await waitFor(() => !workflow.status().working);
-    assert.deepEqual(deliveries, [healthy.id]);
-    assert.deepEqual(workflow.status().messages, { done: 1, ignored: rejected.length - 1, pending: 1 });
+    assert.deepEqual([...deliveries].sort(), [healthy.id, spfAligned.id, dkimAligned.id].sort());
+    assert.deepEqual(workflow.status().messages, { done: 3, ignored: rejected.length - 1, pending: 1 });
     assert.deepEqual(workflow.inspect('aa0a'), [], 'responder discovery excludes pre-activation mail');
     assert.equal(workflow.inspect(unreadable.id)[0].message.status, 'pending');
     await workflow.stop();
@@ -1667,9 +1672,9 @@ test('only authorized human mail dispatches; unreadable threads retry after rest
     h.setFixture(f);
     workflow = createMailWorkflow({ config, stateDir: h.stateDir, subagent });
     await workflow.start(); await waitFor(() => !workflow.status().working);
-    assert.deepEqual(deliveries, [healthy.id, unreadable.id]);
-    assert.deepEqual(workflow.status().messages, { done: 2, ignored: rejected.length - 1 });
-    assert.deepEqual(workflow.status().jobs, { skipped: 2 });
+    assert.deepEqual([...deliveries].sort(), [healthy.id, unreadable.id, spfAligned.id, dkimAligned.id].sort());
+    assert.deepEqual(workflow.status().messages, { done: 4, ignored: rejected.length - 1 });
+    assert.deepEqual(workflow.status().jobs, { skipped: 4 });
   } finally { await workflow.stop(); }
 }));
 
